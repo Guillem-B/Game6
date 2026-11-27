@@ -3,7 +3,8 @@
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (quality, balanced or performance)
-# -Tuned        validated Etapas 1-10 settings (RDNA 4 memory trims, ports, ambient specular, panel)
+# -Tuned        validated Etapas 1-11 settings (RDNA 4 memory trims, ports, ambient specular, panel, skip intro)
+# -SkipIntro    presses Enter every 2 s from 8 s to 40 s (VICTORY_KEYS) to skip the intro
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -13,6 +14,7 @@ param(
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [switch]$Tuned,
+    [switch]$SkipIntro,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
@@ -29,6 +31,7 @@ if ($Safe) {
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+$skipIntroKeys = '8:Enter,10:Enter,12:Enter,14:Enter,16:Enter,18:Enter,20:Enter,22:Enter,24:Enter,26:Enter,28:Enter,30:Enter,32:Enter,34:Enter,36:Enter,38:Enter,40:Enter'
 if ($Tuned) {
     $tunedSettings = @{
         VICTORY_PANEL               = '1'
@@ -39,7 +42,7 @@ if ($Tuned) {
         VICTORY_CARD_BUFFERS_MIN_KB = '256'
         VICTORY_D3D12_DRED          = '0'
         VICTORY_PORT_CONSTANTS      = '1'
-        VICTORY_PORT_GUARD          = '1'
+        VICTORY_PORT_GUARD_PLAN     = '1'
         VICTORY_PORT_JOURNAL        = '1'
         VICTORY_WC_NO_BACK          = '1'
         VICTORY_WC_NO_BACK_MIN_KB   = '1024'
@@ -47,11 +50,11 @@ if ($Tuned) {
         VICTORY_SOFT_VIEWS          = 'copies'
         VICTORY_TABLED_REREAD       = '1'
         VICTORY_AMBIENT             = '0.8'
-        VICTORY_AMBIENT_AIR         = '1.5'
-        VICTORY_AMBIENT_SPECULAR    = '1'
+        VICTORY_KEYS                = $skipIntroKeys
     }
     foreach ($k in $tunedSettings.Keys) { $settings[$k] = $tunedSettings[$k] }
 }
+if ($SkipIntro) { $settings.VICTORY_KEYS = $skipIntroKeys }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"

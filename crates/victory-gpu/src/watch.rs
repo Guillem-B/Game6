@@ -1080,9 +1080,23 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !held_ahead.holds(first, last) && !alone_ranges.iter().any(|&(a, b)| a <= first && last <= b) {
+        if !held_ahead.holds(first, last) {
             alone_ranges.push((first, last));
         }
+    }
+    if alone_ranges.len() > 1 {
+        alone_ranges.sort_unstable();
+        let mut write = 0usize;
+        for read in 1..alone_ranges.len() {
+            let (a, b) = alone_ranges[read];
+            if a <= alone_ranges[write].1 {
+                alone_ranges[write].1 = alone_ranges[write].1.max(b);
+            } else {
+                write += 1;
+                alone_ranges[write] = (a, b);
+            }
+        }
+        alone_ranges.truncate(write + 1);
     }
     let mut ahead = held_ahead.take();
     let answers = spread_each(alone_ranges.len(), |r| {
@@ -1526,16 +1540,16 @@ pub(crate) fn port_guard() -> bool {
 /// submission a frame spent up to 6 ms in it alone, the six threads beside it
 /// idle (runs lane-1, guard-3).
 pub(crate) fn port_guard_plan() -> bool {
-    if !port_guard() {
-        return false;
-    }
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_PORT_GUARD_PLAN") {
         return on;
     }
     // Read here: renderer port #6's planning beside the submitting thread.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_GUARD_PLAN").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_PORT_GUARD_PLAN") {
+        Some(v) => v != "0",
+        None => port_guard(),
+    })
 }
 
 #[cfg(test)]
