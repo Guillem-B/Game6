@@ -3788,6 +3788,7 @@ impl State {
             let recording = self.recording;
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
+            let mut copies = crate::descriptor::host::CopyBatch::new();
             for k in 0..n {
                 let index = first + k;
                 // A view this list has made before: its descriptor copied,
@@ -3795,7 +3796,7 @@ impl State {
                 if list_views
                     && !group.entry(k).is_some_and(|u| u.kind == ResourceType::Cbv)
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed_batched(recording, words, index, &mut copies)
                 {
                     let kind = group
                         .entry(k)
@@ -3891,6 +3892,7 @@ impl State {
                     }
                 }
             }
+            copies.flush();
             made.push((slot, first * 32));
         }
         made

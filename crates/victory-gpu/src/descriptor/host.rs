@@ -2838,7 +2838,30 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
+    #[allow(dead_code)]
     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+        self.make_listed_impl(recording, words, index, None)
+    }
+
+    /// As [`HostHeap::make_listed`], but queues descriptor copies into `batch`
+    /// instead of issuing one `CopyDescriptorsSimple` call per descriptor.
+    pub(crate) fn make_listed_batched(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        batch: &mut CopyBatch,
+    ) -> Option<Listed> {
+        self.make_listed_impl(recording, words, index, Some(batch))
+    }
+
+    fn make_listed_impl(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        batch: Option<&mut CopyBatch>,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -2871,25 +2894,41 @@ impl HostHeap {
                 views.made.insert(words, ListView { view, at, twin, kept, listed });
             }
             let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
-                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(batch) = batch {
+                self.mark_written(index);
+                batch.push(self.cpu(index), views.slot(made.at));
+                if made.twin && twins {
+                    self.mark_written(self.raw + index);
+                    batch.push(self.cpu(self.raw + index), views.slot(made.at + 1));
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
             } else {
-                self.clear_twin(index);
+                self.copy_from(index, views.slot(made.at));
+                if made.twin && twins {
+                    self.copy_from(self.raw + index, views.slot(made.at + 1));
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
             }
-            self.keep(index, made.kept.clone());
+            self.keep_ref(index, made.kept.as_ref());
             Some(made.listed)
         })
+    }
+
+    fn mark_written(&self, _to: u32) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(written) = self.written.get(_to as usize) {
+            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
-        #[cfg(feature = "diagnostics")]
-        if let Some(written) = self.written.get(to as usize) {
-            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.mark_written(to);
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
@@ -2950,6 +2989,25 @@ impl HostHeap {
         };
         // A running submission may still read the old resource through
         // this slot.
+        if let Some(old) = old {
+            crate::host::retire_resource(old);
+        }
+    }
+
+    /// Slot `index` now views `resource` (or nothing of the host's), cloning it
+    /// only when it differs from what is currently kept.
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            use windows::core::Interface;
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+                return;
+            }
+            std::mem::replace(&mut *slot, resource.cloned())
+        };
         if let Some(old) = old {
             crate::host::retire_resource(old);
         }
@@ -6208,4 +6266,60 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+/// Batches single-slot descriptor copies on one thread and flushes them with
+/// `CopyDescriptors` instead of issuing one `CopyDescriptorsSimple` call per slot.
+pub(crate) struct CopyBatch {
+    dsts: [D3D12_CPU_DESCRIPTOR_HANDLE; Self::CAP],
+    srcs: [D3D12_CPU_DESCRIPTOR_HANDLE; Self::CAP],
+    len: usize,
+}
+
+impl CopyBatch {
+    const CAP: usize = 64;
+
+    pub(crate) fn new() -> Self {
+        let zero = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 };
+        Self { dsts: [zero; Self::CAP], srcs: [zero; Self::CAP], len: 0 }
+    }
+
+    pub(crate) fn push(&mut self, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if self.len == Self::CAP {
+            self.flush();
+        }
+        self.dsts[self.len] = dst;
+        self.srcs[self.len] = src;
+        self.len += 1;
+    }
+
+    pub(crate) fn flush(&mut self) {
+        let count = self.len;
+        if count == 0 {
+            return;
+        }
+        self.len = 0;
+        let Some(host) = host() else { return };
+        // SAFETY: `dsts` and `srcs` hold valid non-overlapping CPU descriptor handles up to `count`.
+        unsafe {
+            if count == 1 {
+                host.device.CopyDescriptorsSimple(
+                    1,
+                    self.dsts[0],
+                    self.srcs[0],
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            } else {
+                host.device.CopyDescriptors(
+                    count as u32,
+                    self.dsts.as_ptr(),
+                    None,
+                    count as u32,
+                    self.srcs.as_ptr(),
+                    None,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
+    }
 }

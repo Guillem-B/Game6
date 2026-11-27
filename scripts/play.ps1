@@ -45,7 +45,6 @@ if ($Tuned) {
         VICTORY_WC_NO_BACK_MIN_KB   = '1024'
         VICTORY_LEAVE_OUT           = '02384a60fda6f2d0,731a39171b568298'
         VICTORY_SOFT_VIEWS          = 'copies'
-        VICTORY_EARLY_DEPTH         = '1'
         VICTORY_TABLED_REREAD       = '1'
         VICTORY_AMBIENT             = '0.8'
         VICTORY_AMBIENT_AIR         = '1.5'
