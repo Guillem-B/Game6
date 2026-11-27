@@ -882,6 +882,7 @@ fn submit_profile_line(frames: f64) {
             commit >> 20,
         );
     }
+    crate::spread::line();
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -6014,9 +6015,12 @@ impl Host {
         let mut settled = std::time::Duration::ZERO;
         let prof_on = submit_profile_on();
         let mut prof = prof_on.then(std::time::Instant::now);
+        let mut sub_ns = [0u64; 11];
         let mut prof_mark = |slot: usize| {
             if let Some(t) = prof.as_mut() {
-                SUBMIT_PROF[slot].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let ns = t.elapsed().as_nanos() as u64;
+                SUBMIT_PROF[slot].fetch_add(ns, Ordering::Relaxed);
+                sub_ns[slot] += ns;
                 *t = std::time::Instant::now();
             }
         };
@@ -6217,6 +6221,20 @@ impl Host {
             };
             awake::sent(&self.device);
             prof_mark(10);
+            if prof_on {
+                let sub_total: u64 = sub_ns.iter().sum();
+                if sub_total >= 35_000_000 {
+                    let s = sub_ns.map(|ns| ns as f64 / 1e6);
+                    tracing::info!(
+                        "submit spike (VICTORY_SUBMIT_PROFILE=1): total {:.1} ms (settled {:.1}) = ask_once {:.1}, stale {:.1}, front {:.1}, deferred {:.1}, prelude {:.1}, fill {:.1}, flush {:.1}, snap {:.1}, card {:.1}, heaps {:.1}, send {:.1} (runs={}, lists={})",
+                        sub_total as f64 / 1e6,
+                        settled.as_secs_f64() * 1000.0,
+                        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10],
+                        runs.len(),
+                        lists.len(),
+                    );
+                }
+            }
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             self.card_sent();
@@ -9623,6 +9641,9 @@ impl Meter {
         self.last_present = status;
         if status != S_OK {
             return false;
+        }
+        if submit_profile_on() {
+            crate::spread::presented();
         }
         self.frame(hwnd);
         true
