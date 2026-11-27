@@ -8390,6 +8390,9 @@ fn list_front(steps: &[Step], textures: bool) -> ListFront {
     let mut refreshed: ByCopy<()> = ByCopy::default();
     let touches = steps.iter().filter_map(|step| match step {
         Step::Refresh(shadow, from, len) => {
+            if shadow.in_place() {
+                return None;
+            }
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if refreshed.insert(key, ()).is_none() {
                 shadows.push((key, shadow.clone()));
@@ -8676,6 +8679,9 @@ fn wide_textures() -> bool {
 
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        if shadow.in_place() {
+            return;
+        }
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
@@ -8724,7 +8730,7 @@ impl Batch {
     }
 
     /// Brings `[from, to)` of a copy up to date, timed.
-    fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+    fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) -> usize {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
@@ -8733,6 +8739,7 @@ impl Batch {
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        copied
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -8807,6 +8814,9 @@ impl Batch {
             for step in &list.deferred().copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
+                        if shadow.in_place() {
+                            continue;
+                        }
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         if key != last {
                             copies.entry(key).or_insert_with(|| shadow.clone());
@@ -8877,25 +8887,71 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        if spans.len() > 2 {
+            spans.sort_unstable_by_key(|(_, from, to)| std::cmp::Reverse(to.saturating_sub(*from)));
+        }
+        let prof_on = submit_profile_on();
+        let (span_count, due_count, max_span_kb) = if prof_on {
+            let max_bytes = spans.iter().map(|(_, f, t)| t.saturating_sub(*f)).max().unwrap_or(0);
+            (spans.len(), due.len(), max_bytes >> 10)
+        } else {
+            (0, 0, 0)
+        };
+        const LARGE: usize = 64;
+        const CHUNK: usize = 16;
+        let large = spans.len().min(LARGE);
+        let tail_chunks = (spans.len() - large).div_ceil(CHUNK);
+        let total_jobs = due.len() + large + tail_chunks;
+        let stats = std::sync::Arc::new([
+            std::sync::atomic::AtomicU64::new(0),
+            std::sync::atomic::AtomicU64::new(0),
+        ]);
+        let stats_w = stats.clone();
+        crate::shadow::wide_each(total_jobs, move |i| {
             // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
+            let Some(j) = i.checked_sub(due.len()) else {
                 due[i].refresh();
                 return;
             };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+            let run_span = |idx: usize| {
+                let (shadow, from, to) = &spans[idx];
+                if many && shadow.nothing_new(*from, *to - *from) {
+                    #[cfg(feature = "diagnostics")]
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let copied = Self::update(shadow, *from, *to);
+                if prof_on {
+                    stats_w[0].fetch_add(1, Ordering::Relaxed);
+                    stats_w[1].fetch_add(copied as u64, Ordering::Relaxed);
+                }
+            };
+            if j < large {
+                run_span(j);
+            } else {
+                let base = large + (j - large) * CHUNK;
+                let end = (base + CHUNK).min(spans.len());
+                for k in base..end {
+                    run_span(k);
+                }
             }
-            Self::update(shadow, *from, *to);
         });
         if ahead {
             crate::watch::ask_ahead_done();
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
+        if prof_on && took >= 20_000 {
+            tracing::info!(
+                "front spike (VICTORY_SUBMIT_PROFILE=1): {:.1} ms (spans={}, updated={}, copied={} KB, due_textures={}, max_span={} KB)",
+                took as f64 / 1000.0,
+                span_count,
+                stats[0].load(Ordering::Relaxed),
+                stats[1].load(Ordering::Relaxed) >> 10,
+                due_count,
+                max_span_kb,
+            );
+        }
         let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
         PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
@@ -8916,6 +8972,9 @@ impl Batch {
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 touches.push(match step {
                     Step::Refresh(shadow, at, len) => {
+                        if shadow.in_place() {
+                            continue;
+                        }
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         copies.entry(key).or_insert_with(|| shadow.clone());
                         Touch::Refresh(key, *at, *at + *len)
@@ -9072,7 +9131,7 @@ impl Batch {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
                     .drain(..)
-                    .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
+                    .map(|(shadow, from, to)| Box::new(move || { Self::update(&shadow, from, to); }) as Box<dyn FnOnce() + Send>)
                     .collect();
                 crate::shadow::wide_run(jobs);
             }
