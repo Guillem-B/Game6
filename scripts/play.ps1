@@ -3,6 +3,7 @@
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (quality, balanced or performance)
+# -Tuned        validated Etapas 1-10 settings (RDNA 4 memory trims, ports, ambient specular, panel)
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -11,6 +12,7 @@ param(
     [switch]$Safe,
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
+    [switch]$Tuned,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
@@ -27,6 +29,30 @@ if ($Safe) {
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+if ($Tuned) {
+    $tunedSettings = @{
+        VICTORY_PANEL               = '1'
+        VICTORY_RESIDENCY           = '1'
+        VICTORY_KEEP_FREED          = '0'
+        VICTORY_DSTORAGE_STAGING_MB = '128'
+        VICTORY_CARD_BUFFERS_MIN_MB = '1'
+        VICTORY_CARD_BUFFERS_MIN_KB = '256'
+        VICTORY_D3D12_DRED          = '0'
+        VICTORY_PORT_CONSTANTS      = '1'
+        VICTORY_PORT_GUARD          = '1'
+        VICTORY_PORT_JOURNAL        = '1'
+        VICTORY_WC_NO_BACK          = '1'
+        VICTORY_WC_NO_BACK_MIN_KB   = '1024'
+        VICTORY_LEAVE_OUT           = '02384a60fda6f2d0,731a39171b568298'
+        VICTORY_SOFT_VIEWS          = 'copies'
+        VICTORY_EARLY_DEPTH         = '1'
+        VICTORY_TABLED_REREAD       = '1'
+        VICTORY_AMBIENT             = '0.8'
+        VICTORY_AMBIENT_AIR         = '1.5'
+        VICTORY_AMBIENT_SPECULAR    = '1'
+    }
+    foreach ($k in $tunedSettings.Keys) { $settings[$k] = $tunedSettings[$k] }
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"

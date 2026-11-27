@@ -2221,6 +2221,58 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    if crate::residency::pressured() || crate::residency::limited_host_ram() {
+        const UNMAPPED_PART: usize = 1024;
+        static UNMAPPED_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let unmapped_from = UNMAPPED_FROM.load(Relaxed);
+        let mut checked = 0usize;
+        let mut next_from = 0usize;
+        for &at in all.range(unmapped_from..) {
+            // SAFETY: same table guard as above.
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            if used == 0 || !r.host.placed.load(Relaxed) || !fills(&r.desc) {
+                continue;
+            }
+            checked += 1;
+            if !crate::texture::host_wrote(at)
+                && crate::host::long_ago(used, 2_000, IDLE_FRAMES)
+                && !crate::texture::committed(r.data().cast_const(), 1)
+            {
+                let gone = {
+                    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                    let idle = made.as_ref().is_some_and(|(host, _)| {
+                        crate::host::long_ago(r.host.used.load(Relaxed), 2_000, IDLE_FRAMES)
+                            && std::sync::Arc::strong_count(host) == 1
+                            && crate::host::references(&host.texture) == 1
+                    });
+                    if idle {
+                        crate::texture::unstage(at as This);
+                        r.host.wanted.store(u32::MAX, Relaxed);
+                        made.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((host, _)) = gone {
+                    r.host.gone.store(true, Relaxed);
+                    KINDS[2].fetch_add(1, Relaxed);
+                    KINDS[3].fetch_add(host.bytes, Relaxed);
+                    went += 1;
+                    bytes += host.bytes;
+                    if first.is_none() {
+                        first = Some(at);
+                    }
+                    crate::host::retire(host);
+                }
+            }
+            if checked >= UNMAPPED_PART {
+                next_from = at + 1;
+                break;
+            }
+        }
+        UNMAPPED_FROM.store(next_from, Relaxed);
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);

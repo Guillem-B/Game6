@@ -405,8 +405,9 @@ impl CpuMeter {
             self.cores_pct.clear();
             let mut sum = 0.0f32;
             for (&(pi, pt), &(ni, nt)) in self.prev.iter().zip(&now) {
-                let dt = (nt - pt).max(1) as f32;
-                let di = (ni - pi).clamp(0, nt - pt) as f32;
+                let raw_dt = (nt - pt).max(0);
+                let dt = raw_dt.max(1) as f32;
+                let di = (ni - pi).clamp(0, raw_dt) as f32;
                 let busy = ((1.0 - di / dt) * 100.0).clamp(0.0, 100.0);
                 self.cores_pct.push(busy);
                 sum += busy;

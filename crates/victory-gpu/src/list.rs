@@ -241,6 +241,38 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+#[cfg(windows)]
+fn idle_most() -> (usize, u64) {
+    if crate::residency::critical_commit() {
+        (160, 64 << 20)
+    } else if crate::residency::pressured() {
+        (160, 64 << 20)
+    } else if crate::residency::limited_host_ram() {
+        (256, 128 << 20)
+    } else {
+        IDLE_MOST
+    }
+}
+
+/// Drops excess idle host lists under RAM or commit pressure outside the pool lock.
+#[cfg(windows)]
+pub(crate) fn trim_idle() {
+    let (max_lists, max_bytes) = idle_most();
+    let dropped: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        while idle.0.len() > max_lists || idle.1 > max_bytes {
+            let Some(item) = idle.0.pop() else {
+                break;
+            };
+            idle.1 = idle.1.saturating_sub(item.1);
+            out.push(item);
+        }
+        out
+    };
+    drop(dropped);
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -276,11 +308,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    let (max_lists, max_bytes) = idle_most();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= max_lists {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -288,7 +321,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < max_lists && idle.1 + bytes <= max_bytes {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }

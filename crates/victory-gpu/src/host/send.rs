@@ -120,7 +120,35 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() {
+        256 << 20
+    } else if crate::residency::critical_commit() {
+        64 << 20
+    } else if crate::residency::pressured() {
+        128 << 20
+    } else if crate::residency::limited_host_ram() {
+        256 << 20
+    } else {
+        768 << 20
+    }
+}
+
+/// Drops excess pooled upload memory when RAM or commit headroom drops.
+pub(super) fn trim_spare() {
+    let limit = kept();
+    let dropped: Vec<Memory> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        let mut total: u64 = spare.iter().map(|m| m.size).sum();
+        let mut out = Vec::new();
+        while total > limit && !spare.is_empty() {
+            let removed = spare.remove(0);
+            total = total.saturating_sub(removed.size);
+            out.push(removed);
+        }
+        out
+    };
+    drop(dropped);
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

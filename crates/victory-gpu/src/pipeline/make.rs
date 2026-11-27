@@ -84,6 +84,9 @@ impl Pending {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
                 None
+            } else if !leave_out().is_empty() && self.shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+                tracing::info!(key = self.key, shaders = ?self.shaders, "not made: named in VICTORY_LEAVE_OUT");
+                None
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
@@ -102,6 +105,21 @@ impl Pending {
 /// Pipelines not made for being on the list of those the driver's compiler
 /// crashes on.
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
+
+/// Parse a comma-separated list of 16-hex-digit shader hashes (`VICTORY_LEAVE_OUT`).
+fn parse_leave_out(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect()
+}
+
+/// Shader hashes whose pipelines are left out in every build
+/// (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`).
+fn leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| parse_leave_out(&std::env::var("VICTORY_LEAVE_OUT").unwrap_or_default()))
+}
 
 /// The keys of the pipelines the driver's compiler crashed on
 /// (`warm-bad.txt` beside the pipeline library, one key to a line, then
@@ -839,5 +857,14 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn leave_out_parses_16_hex_hashes() {
+        assert_eq!(
+            parse_leave_out(" 02384A60FDA6F2D0 , invalid, 731a39171b568298 , 1234 "),
+            vec!["02384a60fda6f2d0", "731a39171b568298"]
+        );
+        assert!(parse_leave_out("").is_empty());
     }
 }
