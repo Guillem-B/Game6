@@ -391,6 +391,7 @@ pub(crate) fn line(frames: f64) {
                 top.join(", ")
             );
         }
+        crate::draw::indirect_profile_line(frames);
     }
 }
 

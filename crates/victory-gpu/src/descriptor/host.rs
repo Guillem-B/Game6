@@ -2982,7 +2982,7 @@ impl HostHeap {
     fn keep_inner(&self, index: u32, want: usize, next: impl FnOnce() -> Option<ID3D12Resource>) {
         use std::sync::atomic::Ordering::{Acquire, Release};
         use windows::core::Interface;
-        if index >= self.count
+        if want != 0
             && self.kept_raw.get(index as usize).is_some_and(|r| r.load(Acquire) == want)
         {
             return;
@@ -2995,10 +2995,11 @@ impl HostHeap {
             if slot.as_ref().map_or(0, |r| Interface::as_raw(r) as usize) == want {
                 return;
             }
+            let old = std::mem::replace(&mut *slot, next());
             if let Some(raw) = self.kept_raw.get(index as usize) {
                 raw.store(want, Release);
             }
-            std::mem::replace(&mut *slot, next())
+            old
         };
         // A running submission may still read the old resource through
         // this slot.
@@ -3349,6 +3350,23 @@ impl HostHeap {
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
+    /// As [`HostHeap::mirror`], without returning the [`View`]: skips
+    /// `view_at` on the quick path when the slot is already made from `handle`.
+    pub(crate) fn mirror_only(&self, index: u32, handle: u64, for_draw: bool) {
+        if index < self.count {
+            // SAFETY: the handle is a descriptor slot in title memory.
+            let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            let key = u64::from(generation) << 32 | u64::from(i);
+            if tag == VIEW_TAG
+                && quick_mirror()
+                && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+            {
+                return;
+            }
+        }
+        let _ = self.mirror(index, handle, for_draw);
+    }
+
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the

@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -246,23 +246,32 @@ struct Aside {
     queue: ID3D12CommandQueue,
     list: ID3D12CommandList,
     fence: ID3D12Fence,
-    event: windows::Win32::Foundation::HANDLE,
     value: u64,
     _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
 }
-// SAFETY: D3D12 objects are free-threaded, the event is waited on by one
-// thread at a time (the lock).
+// SAFETY: D3D12 objects are free-threaded (the lock serializes access).
 unsafe impl Send for Aside {}
 
-/// New memory of the card is mapped into its address space when this
-/// returns: a copy of a few bytes is sent to a queue of ours after the
-/// memory was made, which the system starts only when all mappings asked
-/// for so far are done, and waited for. (`MakeResident` came back before
-/// that: run n11 was lost as n08 was with it alone.) Best done off a hot
-/// path: a tenth of a millisecond to some.
-pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
-    static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+static MAP_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Marks that new card memory was mapped and needs a GPU-side flush before the
+/// next main-queue submission ([`flush_mapped`]).
+pub(crate) fn mapped(_device: &ID3D12Device) -> windows::core::Result<()> {
     if !wait_resident() {
+        return Ok(());
+    }
+    MAP_PENDING.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Coalesced GPU-side flush of pending [`mapped`] memory mappings onto
+/// `target_queue` without CPU-side `WaitForSingleObject`.
+pub(crate) fn flush_mapped(
+    device: &ID3D12Device,
+    target_queue: &ID3D12CommandQueue,
+) -> windows::core::Result<()> {
+    static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+    if !MAP_PENDING.swap(false, Ordering::AcqRel) {
         return Ok(());
     }
     let started = std::time::Instant::now();
@@ -305,7 +314,6 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 queue,
                 list: list.cast()?,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                event: CreateEventW(None, false, false, None)?,
                 value: 0,
                 _keep: (allocator, [from, to]),
             });
@@ -314,10 +322,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
-        }
+        target_queue.Wait(&a.fence, a.value)?;
     }
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
@@ -848,9 +853,17 @@ fn card_clock_line(frames: f64, ms: f64) {
     );
 }
 
-fn submit_profile_on() -> bool {
+pub(crate) fn submit_profile_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_PROFILE").is_some_and(|v| v == "1"))
+}
+
+/// Breakdown of `Batch::refresh_spans` (`VICTORY_SUBMIT_PROFILE=1`):
+/// [0]=due_tex_us, [1]=watch_us, [2]=copy_us, [3]=sparse_hits.
+static FRONT_PROF: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn add_front_watch_us(us: u64) {
+    FRONT_PROF[1].fetch_add(us, Ordering::Relaxed);
 }
 
 /// Release-compatible breakdown of `submit_inner` (`VICTORY_SUBMIT_PROFILE=1`):
@@ -4823,6 +4836,7 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    let _ = flush_mapped(&self.device, &self.queue);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -5193,6 +5207,7 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = flush_mapped(&self.device, &self.queue);
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -5487,6 +5502,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    let _ = flush_mapped(&self.device, &self.queue);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
@@ -6212,6 +6228,7 @@ impl Host {
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
+                let _ = flush_mapped(&self.device, &self.queue);
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
@@ -6288,6 +6305,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
+                let _ = flush_mapped(&self.device, &self.queue);
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
                 let waited = self
@@ -8907,10 +8925,23 @@ impl Batch {
             std::sync::atomic::AtomicU64::new(0),
         ]);
         let stats_w = stats.clone();
+        let top3 = prof_on.then(|| std::sync::Arc::new(std::sync::Mutex::new([(0usize, 0u64, 0u64, false); 3])));
+        let top3_w = top3.clone();
+        let front_before = if prof_on {
+            [0, 1, 2, 3].map(|i| FRONT_PROF[i].load(Ordering::Relaxed))
+        } else {
+            [0; 4]
+        };
         crate::shadow::wide_each(total_jobs, move |i| {
             // The textures first: they are the longer pieces.
             let Some(j) = i.checked_sub(due.len()) else {
-                due[i].refresh();
+                if prof_on {
+                    let t = std::time::Instant::now();
+                    due[i].refresh();
+                    FRONT_PROF[0].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                } else {
+                    due[i].refresh();
+                }
                 return;
             };
             let run_span = |idx: usize| {
@@ -8924,6 +8955,15 @@ impl Batch {
                 if prof_on {
                     stats_w[0].fetch_add(1, Ordering::Relaxed);
                     stats_w[1].fetch_add(copied as u64, Ordering::Relaxed);
+                    if copied > 0
+                        && let Some(top) = &top3_w
+                        && let Ok(mut top) = top.lock()
+                        && copied > top[2].0
+                    {
+                        let (addr, len) = shadow.span();
+                        top[2] = (copied, addr, len, !shadow.unwatched());
+                        top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                    }
                 }
             };
             if j < large {
@@ -8942,14 +8982,40 @@ impl Batch {
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
         if prof_on && took >= 20_000 {
+            let top_str = top3
+                .as_ref()
+                .and_then(|t| t.lock().ok())
+                .map(|top| {
+                    top.iter()
+                        .filter(|(copied, _, _, _)| *copied > 0)
+                        .map(|(copied, addr, len, watched)| {
+                            format!(
+                                "{addr:#x} len={} KB copied={} KB watched={watched}",
+                                len >> 10,
+                                copied >> 10
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let due_tex_us = FRONT_PROF[0].load(Ordering::Relaxed).saturating_sub(front_before[0]);
+            let watch_us = FRONT_PROF[1].load(Ordering::Relaxed).saturating_sub(front_before[1]);
+            let copy_us = FRONT_PROF[2].load(Ordering::Relaxed).saturating_sub(front_before[2]);
+            let sparse_hits = FRONT_PROF[3].load(Ordering::Relaxed).saturating_sub(front_before[3]);
             tracing::info!(
-                "front spike (VICTORY_SUBMIT_PROFILE=1): {:.1} ms (spans={}, updated={}, copied={} KB, due_textures={}, max_span={} KB)",
+                "front spike (VICTORY_SUBMIT_PROFILE=1): {:.1} ms (spans={}, updated={}, copied={} KB, due_textures={}, max_span={} KB) top=[{}] due_tex_us={} watch_us={} copy_us={} sparse_hits={}",
                 took as f64 / 1000.0,
                 span_count,
                 stats[0].load(Ordering::Relaxed),
                 stats[1].load(Ordering::Relaxed) >> 10,
                 due_count,
                 max_span_kb,
+                top_str,
+                due_tex_us,
+                watch_us,
+                copy_us,
+                sparse_hits,
             );
         }
         let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
@@ -9019,21 +9085,23 @@ impl Batch {
         // Below this many the threads cost more than they save.
         const FEW: usize = 96;
         const PART: usize = 64;
+        const WIDE_BYTES: usize = 64 * 1024;
         if self.fills.is_empty() {
             return;
         }
         let started = std::time::Instant::now();
-        if self.fills.len() < FEW {
-            for (dst, src, len) in self.fills.drain(..) {
-                copy_mapped(dst as *mut u8, src as *const u8, len, false);
-            }
-        } else {
+        let total_bytes: usize = self.fills.iter().map(|&(_, _, len)| len).sum();
+        if wide_fills() && (self.fills.len() >= FEW || total_bytes >= WIDE_BYTES) {
             let fills = std::mem::take(&mut self.fills);
             crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
                 for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                 }
             });
+        } else {
+            for (dst, src, len) in self.fills.drain(..) {
+                copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            }
         }
         let took = started.elapsed();
         PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
@@ -9081,9 +9149,12 @@ impl Batch {
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
+        const WIDE_BYTES: usize = 64 * 1024;
         let light = crate::watch::light();
+        let total_bytes: usize = self.refreshes.iter().map(|(_, from, to)| to.saturating_sub(*from)).sum();
+        let wide = wide_refresh() && (self.refreshes.len() >= 4 || total_bytes >= WIDE_BYTES);
         // Renderer port #6: looked at on the threads beside, below.
-        let beside = light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= 4;
+        let beside = light && crate::watch::port_guard_plan() && wide;
         if light && self.refreshes.len() <= FEW && !beside {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
@@ -9107,7 +9178,7 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        if wide_refresh() && self.refreshes.len() >= 4 {
+        if wide {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
@@ -9171,6 +9242,15 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if len == 0 {
         return;
     }
+    struct ProfGuard(Option<std::time::Instant>);
+    impl Drop for ProfGuard {
+        fn drop(&mut self) {
+            if let Some(t) = self.0 {
+                FRONT_PROF[2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+    let _prof = ProfGuard(submit_profile_on().then(std::time::Instant::now));
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
     // the destination's region: in the title's big blocks that is
@@ -9210,6 +9290,9 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
     #[cfg(feature = "diagnostics")]
     let sparse = std::time::Instant::now();
+    if submit_profile_on() {
+        FRONT_PROF[3].fetch_add(1, Ordering::Relaxed);
+    }
     if !title_dst && len >= 64 << 10 {
         read_sparse(src, dst, len);
     } else {
@@ -9387,7 +9470,8 @@ fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if crate::safecopy::on() {
         // SAFETY: the destination is mapped writable memory of `len` bytes;
-        // a source page that is not there fails the copy.
+        // a source page that is not there fails the copy and returns `false`
+        // directly so `read_sparse` can handle partial ranges without a syscall.
         return unsafe { crate::safecopy::copy(dst, src, len) };
     }
     let mut done = 0;
