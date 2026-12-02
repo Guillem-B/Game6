@@ -78,12 +78,37 @@ const ADDRESS_32BIT: u64 = 4;
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// Console GPU access protection bits (`PAGE_GRAPHICS_READONLY`..=`PAGE_GRAPHICS_EXECUTE_READWRITE`).
 const GPU_ACCESS_PROTECTION: u32 = 0x1_f000;
+/// Title RT/GPU-only pool protection (`PAGE_READWRITE | PAGE_WRITECOMBINE | PAGE_GRAPHICS_READONLY`).
+const RT_POOL_PROTECT: u32 = 0x2404;
+/// Title RT/GPU-only pool XMem flags (`GRAPHICS | 0x20`).
+const RT_POOL_FLAGS: u64 = 0x23;
+/// Title RT/GPU-only pool size (541 MiB).
+const RT_POOL_SIZE: usize = 0x2040_2000;
 
-/// Whether strictly GPU-only allocations skip `MEM_WRITE_WATCH`
-/// (`VICTORY_GPU_ONLY_NO_WATCH=0` disables for A/B/rollback).
+fn is_rt_pool_commit(kind: u32, flags: u64, asked: u32, size: usize) -> bool {
+    kind & MEM_COMMIT != 0
+        && kind & MEM_RESERVE_PLACEHOLDER == 0
+        && flags == RT_POOL_FLAGS
+        && asked == RT_POOL_PROTECT
+        && size == RT_POOL_SIZE
+}
+
+fn gpu_only_flag_enabled(
+    gpu_only: Option<&std::ffi::OsStr>,
+    no_watch: Option<&std::ffi::OsStr>,
+) -> bool {
+    gpu_only.is_none_or(|v| v != "0") && no_watch.is_none_or(|v| v != "0")
+}
+
+/// Whether strictly GPU-only / RT pool allocations skip `MEM_WRITE_WATCH`
+/// (`VICTORY_GPU_ONLY=0` or `VICTORY_GPU_ONLY_NO_WATCH=0` disables for A/B/rollback).
 fn gpu_only_no_watch() -> bool {
-    static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("VICTORY_GPU_ONLY_NO_WATCH").is_none_or(|v| v != "0"));
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        gpu_only_flag_enabled(
+            std::env::var_os("VICTORY_GPU_ONLY").as_deref(),
+            std::env::var_os("VICTORY_GPU_ONLY_NO_WATCH").as_deref(),
+        )
+    });
     *ON
 }
 
@@ -161,13 +186,14 @@ pub extern "system" fn XMemVirtualAlloc(
         && kind & MEM_RESERVE_PLACEHOLDER == 0
         && (asked & HOST_PROTECTION) <= PAGE_NOACCESS
         && asked & GPU_ACCESS_PROTECTION != 0;
-    let gpu_only = gpu_only_no_watch() && constrained && is_gpu_only_commit;
+    let is_rt_pool = is_rt_pool_commit(kind, flags, asked, size);
+    let gpu_only = gpu_only_no_watch() && constrained && (is_gpu_only_commit || is_rt_pool);
     if constrained {
         kind |= MEM_RESERVE;
         // The GPU side copies only the pages the title wrote since its last
         // copy (`victory_gpu`, decision 0007); placeholders cannot be
         // watched (their physical-page views are copied whole), and strictly
-        // GPU-only committed allocations never need write watching.
+        // GPU-only / RT pool allocations skip write watching.
         if kind & MEM_RESERVE_PLACEHOLDER == 0 && !gpu_only {
             kind |= MEM_WRITE_WATCH;
         }
@@ -3531,5 +3557,54 @@ mod tests {
             map_pages(p as *mut c_void, 2, std::ptr::null(), true);
         }
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn gpu_only_flags_respect_opt_out() {
+        use std::ffi::OsStr;
+        assert!(gpu_only_flag_enabled(None, None));
+        assert!(gpu_only_flag_enabled(Some(OsStr::new("1")), None));
+        assert!(!gpu_only_flag_enabled(Some(OsStr::new("0")), None));
+        assert!(!gpu_only_flag_enabled(None, Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn rt_pool_commit_requires_exact_size_and_flags() {
+        assert!(is_rt_pool_commit(
+            MEM_RESERVE | MEM_COMMIT,
+            RT_POOL_FLAGS,
+            RT_POOL_PROTECT,
+            RT_POOL_SIZE,
+        ));
+        assert!(!is_rt_pool_commit(
+            MEM_RESERVE | MEM_COMMIT,
+            RT_POOL_FLAGS,
+            RT_POOL_PROTECT,
+            PAGE,
+        ));
+        assert!(!is_rt_pool_commit(
+            MEM_RESERVE,
+            RT_POOL_FLAGS,
+            RT_POOL_PROTECT,
+            RT_POOL_SIZE,
+        ));
+        assert!(!is_rt_pool_commit(
+            MEM_RESERVE | MEM_COMMIT | MEM_RESERVE_PLACEHOLDER,
+            RT_POOL_FLAGS,
+            RT_POOL_PROTECT,
+            RT_POOL_SIZE,
+        ));
+        assert!(!is_rt_pool_commit(
+            MEM_RESERVE | MEM_COMMIT,
+            ADDRESS_32BIT,
+            RT_POOL_PROTECT,
+            RT_POOL_SIZE,
+        ));
+        assert!(!is_rt_pool_commit(
+            MEM_RESERVE | MEM_COMMIT,
+            RT_POOL_FLAGS,
+            PAGE_READWRITE,
+            RT_POOL_SIZE,
+        ));
     }
 }

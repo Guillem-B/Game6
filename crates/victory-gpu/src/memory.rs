@@ -287,6 +287,14 @@ impl Memory {
             return false;
         }
         let at = (page * PAGE) as usize;
+        if wc_subrange_no_back()
+            && at <= u32::MAX as usize
+            && crate::shadow::is_write_combined(at as u64, PAGE)
+        {
+            self.refused.insert(page);
+            self.stats.unknown += 1;
+            return false;
+        }
         let ours = crate::texture::committed(at as *const u8, PAGE as usize)
             && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {
@@ -1273,9 +1281,43 @@ mod dump {
     }
 }
 
+fn wc_subrange_no_back_enabled(
+    wc_subrange: Option<&std::ffi::OsStr>,
+    bvh_builder: Option<&std::ffi::OsStr>,
+) -> bool {
+    if bvh_builder.is_some_and(|v| v == "1") {
+        return false;
+    }
+    wc_subrange.is_none_or(|v| v != "0")
+}
+
+/// Whether write-combined subranges in the 32-bit heap skip redundant arena
+/// backing (`VICTORY_WC_SUBRANGE_NO_BACK=0` disables; automatically disabled
+/// when `VICTORY_BVH_BUILDER=1`).
+pub(crate) fn wc_subrange_no_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        wc_subrange_no_back_enabled(
+            std::env::var_os("VICTORY_WC_SUBRANGE_NO_BACK").as_deref(),
+            std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wc_subrange_no_back_respects_opt_out_and_bvh_builder_invariant() {
+        use std::ffi::OsStr;
+        assert!(wc_subrange_no_back_enabled(None, None));
+        assert!(wc_subrange_no_back_enabled(Some(OsStr::new("1")), None));
+        assert!(!wc_subrange_no_back_enabled(Some(OsStr::new("0")), None));
+        assert!(!wc_subrange_no_back_enabled(None, Some(OsStr::new("1"))));
+        assert!(!wc_subrange_no_back_enabled(Some(OsStr::new("1")), Some(OsStr::new("1"))));
+        assert!(wc_subrange_no_back_enabled(None, Some(OsStr::new("0"))));
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

@@ -55,10 +55,13 @@ fn parts_on() -> bool {
 }
 
 /// Whether strictly GPU-only allocations skip write-watch registration and CPU
-/// backing mirrors (`VICTORY_GPU_ONLY_NO_WATCH=0` disables for A/B/rollback).
+/// backing mirrors (`VICTORY_GPU_ONLY=0` or `VICTORY_GPU_ONLY_NO_WATCH=0` disables for A/B/rollback).
 pub(crate) fn gpu_only_no_watch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_ONLY_NO_WATCH").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_GPU_ONLY").is_none_or(|v| v != "0")
+            && std::env::var_os("VICTORY_GPU_ONLY_NO_WATCH").is_none_or(|v| v != "0")
+    })
 }
 
 /// Address ranges `[start, end)` marked as strictly GPU-only (no CPU mirror,

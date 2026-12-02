@@ -2253,7 +2253,7 @@ pub(crate) fn write_combined_freed(at: usize, len: usize) {
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
 /// (in one region the title asked for so: regions are hundreds of MB to GB).
-fn is_write_combined(start: u64, len: u64) -> bool {
+pub(crate) fn is_write_combined(start: u64, len: u64) -> bool {
     let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
     all.iter().any(|&(from, to)| from <= start && start + len <= to)
 }
