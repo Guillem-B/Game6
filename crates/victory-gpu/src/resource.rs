@@ -1924,9 +1924,34 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// 238), and the queue was refused from the first world frame on. With
 /// their room kept, the queue stops that much earlier while the world
 /// loads and gets it back as the targets are made.
+/// Default idle settle time (20 s) after which unused render-target room
+/// reserved by `VICTORY_CARD_ROOM_FOR_TARGETS_MB` is released back to the
+/// texture queue (`VICTORY_TARGETS_SETTLE_MS`, `0` disables settling).
+const DEFAULT_TARGETS_SETTLE_MS: u64 = 20_000;
+
+#[cfg(windows)]
+fn targets_settle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_TARGETS_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_TARGETS_SETTLE_MS)
+    })
+}
+
+/// Pure helper for [`targets_room_kept`]: releases the idle unused reserve
+/// once `targets > 0` and no render-target growth has occurred for `settle_ms`.
+fn targets_room_kept_at(most: u64, targets: u64, last_growth_ms: u64, now_ms: u64, settle_ms: u64) -> u64 {
+    if settle_ms > 0 && targets > 0 && now_ms.saturating_sub(last_growth_ms) >= settle_ms {
+        return 0;
+    }
+    most.saturating_sub(targets)
+}
+
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
@@ -1936,7 +1961,15 @@ pub(crate) fn targets_room_kept() -> u64 {
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    let now_ms = crate::host::now_ms();
+    static LAST_TARGETS: AtomicU64 = AtomicU64::new(0);
+    static LAST_GROWTH_MS: AtomicU64 = AtomicU64::new(0);
+    let prev = LAST_TARGETS.swap(targets, Relaxed);
+    if targets > prev {
+        LAST_GROWTH_MS.store(now_ms, Relaxed);
+    }
+    let last_growth = LAST_GROWTH_MS.load(Relaxed);
+    targets_room_kept_at(most, targets, last_growth, now_ms, targets_settle_ms())
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -3618,6 +3651,23 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn targets_room_kept_releases_idle_reserve_after_settle_ms() {
+        let most = 3072u64 << 20;
+        let targets = 1536u64 << 20;
+        // Before any targets exist: keep full reserve.
+        assert_eq!(targets_room_kept_at(most, 0, 0, 30_000, DEFAULT_TARGETS_SETTLE_MS), most);
+        // Within settle window (19.999 s since last growth): keep remaining reserve.
+        assert_eq!(
+            targets_room_kept_at(most, targets, 1_000, 20_999, DEFAULT_TARGETS_SETTLE_MS),
+            most - targets
+        );
+        // At/after 20 s without target growth: release idle reserve.
+        assert_eq!(targets_room_kept_at(most, targets, 1_000, 21_000, DEFAULT_TARGETS_SETTLE_MS), 0);
+        // Settling disabled (0 ms): keep remaining reserve indefinitely.
+        assert_eq!(targets_room_kept_at(most, targets, 1_000, 100_000, 0), most - targets);
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

@@ -107,6 +107,14 @@ enum Retired {
 // reference-counted wrappers holding them, dropped once.
 unsafe impl Send for Retired {}
 
+impl Drop for Retired {
+    fn drop(&mut self) {
+        if let Retired::Resource(res) = self {
+            crate::pool::card_buffer_freed(res);
+        }
+    }
+}
+
 /// Milliseconds since the first call.
 pub(crate) fn now_ms() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
@@ -656,6 +664,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        crate::pool::card_buffer_freed(&object);
         drop(object);
         return;
     }
@@ -10802,7 +10811,51 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        let mem = [own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage];
+        let _ = crate::residency::vram_capped(Some(mem));
+        if crate::residency::vram_reserve_enabled() {
+            static LAST_RESERVE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static LAST_RESERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now_ms = now_ms();
+            let prev_ms = LAST_RESERVE_MS.load(Ordering::Relaxed);
+            if prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= 1_000 {
+                if LAST_RESERVE_MS
+                    .compare_exchange(prev_ms, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    let target = crate::residency::vram_reserve_target(
+                        own.Budget,
+                        own.AvailableForReservation,
+                        crate::residency::vram_cap_bytes(),
+                    );
+                    let last_res = LAST_RESERVED.load(Ordering::Relaxed);
+                    if crate::residency::should_update_vram_reservation(last_res, target) {
+                        // SAFETY: plain DXGI local-segment reservation request.
+                        match unsafe {
+                            adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, target)
+                        } {
+                            Ok(()) => {
+                                LAST_RESERVED.store(target, Ordering::Relaxed);
+                                tracing::info!(
+                                    vram_reserve_mib = target >> 20,
+                                    vram_budget_mib = own.Budget >> 20,
+                                    vram_available_mib = own.AvailableForReservation >> 20,
+                                    "applied local VRAM reservation (VICTORY_VRAM_RESERVE)"
+                                );
+                            }
+                            Err(e) => {
+                                tracing::debug!(
+                                    error = %e,
+                                    vram_reserve_mib = target >> 20,
+                                    "SetVideoMemoryReservation failed"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(mem)
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
@@ -11015,17 +11068,21 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                not_resident(),
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
+        let mut buffer: Option<ID3D12Resource> = crate::pool::card_buffer(&self.device, &desc);
+        let made = if buffer.is_some() {
+            Ok(())
+        } else {
+            // SAFETY: plain creation of a device-local buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    not_resident(),
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            }
         };
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {

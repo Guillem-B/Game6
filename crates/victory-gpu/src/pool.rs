@@ -839,9 +839,205 @@ pub(crate) unsafe fn texture(
     }
 }
 
+/// Default slab size for `VICTORY_CARD_POOL` (16 MiB `DEFAULT` buffer heaps).
+const CARD_POOL_SLAB_BYTES: u64 = 16 << 20;
+/// Alignment for placed buffers in `VICTORY_CARD_POOL` (64 KiB).
+const CARD_POOL_ALIGN: u64 = 64 << 10;
+/// Buffers strictly smaller than 256 KiB are suballocated via `CreatePlacedResource`
+/// to avoid AMD's 256 KiB minimum committed allocation granularity.
+pub(crate) const CARD_POOL_MAX_ALLOC: u64 = 256 << 10;
+
+/// Whether small `DEFAULT` VRAM buffers (`< 256 KiB`) are suballocated from
+/// 16 MiB `DEFAULT` heaps (`VICTORY_CARD_POOL`, enabled by default;
+/// `0`/`false`/`off`/`no` disables).
+pub(crate) fn card_pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_CARD_POOL") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Err(_) => true,
+    })
+}
+
+struct CardSlab<H> {
+    heap: H,
+    next_offset: u64,
+    free: Vec<(u64, u64)>,
+}
+
+struct CardSlabAlloc<H> {
+    slab_bytes: u64,
+    slabs: Vec<CardSlab<H>>,
+}
+
+impl<H> CardSlabAlloc<H> {
+    fn new(slab_bytes: u64) -> Self {
+        Self {
+            slab_bytes,
+            slabs: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self, size: u64, mut make_slab: impl FnMut() -> Option<H>) -> Option<(usize, u64, u64)> {
+        let aligned = size.max(1).next_multiple_of(CARD_POOL_ALIGN);
+        if aligned > self.slab_bytes {
+            return None;
+        }
+        // First try to reuse a fence-safe retired slice from any slab.
+        for (slab_idx, slab) in self.slabs.iter_mut().enumerate() {
+            if let Some(pos) = slab.free.iter().position(|&(_, len)| len >= aligned) {
+                let (offset, len) = slab.free.swap_remove(pos);
+                if len > aligned {
+                    slab.free.push((offset + aligned, len - aligned));
+                }
+                return Some((slab_idx, offset, aligned));
+            }
+        }
+        // Next try bump-allocating from an existing slab.
+        for (slab_idx, slab) in self.slabs.iter_mut().enumerate() {
+            if slab.next_offset + aligned <= self.slab_bytes {
+                let offset = slab.next_offset;
+                slab.next_offset += aligned;
+                return Some((slab_idx, offset, aligned));
+            }
+        }
+        // Allocate a new slab.
+        let heap = make_slab()?;
+        let slab_idx = self.slabs.len();
+        self.slabs.push(CardSlab {
+            heap,
+            next_offset: aligned,
+            free: Vec::new(),
+        });
+        Some((slab_idx, 0, aligned))
+    }
+
+    fn free(&mut self, slab_idx: usize, offset: u64, aligned: u64) {
+        if let Some(slab) = self.slabs.get_mut(slab_idx) {
+            slab.free.push((offset, aligned));
+        }
+    }
+}
+
+struct CardPoolState {
+    alloc: CardSlabAlloc<ID3D12Heap>,
+    live: std::collections::HashMap<usize, (usize, u64, u64)>,
+}
+
+static CARD_POOL: std::sync::OnceLock<Mutex<CardPoolState>> = std::sync::OnceLock::new();
+static CARD_POOL_LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn card_pool() -> &'static Mutex<CardPoolState> {
+    CARD_POOL.get_or_init(|| {
+        Mutex::new(CardPoolState {
+            alloc: CardSlabAlloc::new(CARD_POOL_SLAB_BYTES),
+            live: std::collections::HashMap::new(),
+        })
+    })
+}
+
+/// Suballocates a small `DEFAULT` buffer (`< 256 KiB`, aligned to 64 KiB) from
+/// a 16 MiB `DEFAULT` heap via `CreatePlacedResource` when `VICTORY_CARD_POOL`
+/// is enabled. Returns `None` to fall back to `CreateCommittedResource`.
+pub(crate) fn card_buffer(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
+    if !card_pool_on() || desc.Width >= CARD_POOL_MAX_ALLOC {
+        return None;
+    }
+    let mut state = card_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let (slab_idx, offset, aligned) = state.alloc.alloc(desc.Width, || {
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: CARD_POOL_SLAB_BYTES,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: CARD_POOL_ALIGN,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain DEFAULT buffer-only heap creation.
+        unsafe { device.CreateHeap(&heap_desc, &mut heap) }.ok()?;
+        heap
+    })?;
+    let heap = state.alloc.slabs[slab_idx].heap.clone();
+    drop(state);
+
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: `offset` is 64 KiB-aligned within `heap` of size `CARD_POOL_SLAB_BYTES`.
+    let res = unsafe {
+        device.CreatePlacedResource(
+            &heap,
+            offset,
+            desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut made,
+        )
+    };
+    match (res, made) {
+        (Ok(()), Some(buffer)) => {
+            let key = buffer.as_raw() as usize;
+            let mut state = card_pool().lock().unwrap_or_else(|e| e.into_inner());
+            state.live.insert(key, (slab_idx, offset, aligned));
+            CARD_POOL_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+            Some(buffer)
+        }
+        _ => {
+            let mut state = card_pool().lock().unwrap_or_else(|e| e.into_inner());
+            state.alloc.free(slab_idx, offset, aligned);
+            None
+        }
+    }
+}
+
+/// Reclaims a placed buffer's slice in `VICTORY_CARD_POOL` once its GPU fence
+/// has completed (called from `retire_resource` / `Retired::drop`).
+pub(crate) fn card_buffer_freed(resource: &ID3D12Resource) {
+    if CARD_POOL_LIVE_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let key = resource.as_raw() as usize;
+    let mut state = card_pool().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((slab_idx, offset, aligned)) = state.live.remove(&key) {
+        CARD_POOL_LIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
+        state.alloc.free(slab_idx, offset, aligned);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_pool_suballocates_64k_aligned_and_reuses_freed_slices() {
+        let mut alloc: CardSlabAlloc<u32> = CardSlabAlloc::new(256 << 10);
+        let next_id = std::cell::Cell::new(0u32);
+        let mut make = || {
+            let id = next_id.get() + 1;
+            next_id.set(id);
+            Some(id)
+        };
+        // Small allocations align up to 64 KiB and share a single slab.
+        let a = alloc.alloc(256, &mut make).unwrap();
+        let b = alloc.alloc(65_537, &mut make).unwrap();
+        let c = alloc.alloc(64 << 10, &mut make).unwrap();
+        assert_eq!(a, (0, 0, 64 << 10));
+        assert_eq!(b, (0, 64 << 10, 128 << 10));
+        assert_eq!(c, (0, 192 << 10, 64 << 10));
+        assert_eq!(next_id.get(), 1);
+
+        // Next allocation spills to a second slab.
+        let d = alloc.alloc(1024, &mut make).unwrap();
+        assert_eq!(d, (1, 0, 64 << 10));
+        assert_eq!(next_id.get(), 2);
+
+        // Freeing a slice allows fence-safe reuse without allocating a new slab.
+        alloc.free(b.0, b.1, b.2);
+        let e = alloc.alloc(4096, &mut make).unwrap();
+        assert_eq!(e, (0, 64 << 10, 64 << 10));
+        let f = alloc.alloc(4096, &mut make).unwrap();
+        assert_eq!(f, (0, 128 << 10, 64 << 10));
+        assert_eq!(next_id.get(), 2);
+    }
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {

@@ -291,6 +291,34 @@ pub(crate) fn vram_capped_lately() -> bool {
     VRAM_CAPPED.load(Ordering::Relaxed)
 }
 
+/// Minimum delta (64 MiB) before re-issuing `SetVideoMemoryReservation` so we
+/// avoid thrashing WDDM on tiny budget fluctuations.
+const VRAM_RESERVE_HYSTERESIS_BYTES: u64 = 64 * MIB;
+
+/// Whether preventive local-VRAM reservation via `SetVideoMemoryReservation`
+/// is enabled (`VICTORY_VRAM_RESERVE`, enabled by default; `0`/`false`/`off`/`no`
+/// disables).
+pub(crate) fn vram_reserve_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_VRAM_RESERVE") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Err(_) => true,
+    })
+}
+
+/// Target local-VRAM reservation in bytes, clamped by both DXGI's
+/// `AvailableForReservation` and the effective safe cap (`VICTORY_VRAM_CAP_MB`).
+pub(crate) fn vram_reserve_target(budget: u64, available_for_reservation: u64, cap: Option<u64>) -> u64 {
+    let effective = cap.map_or(budget, |c| budget.min(c));
+    available_for_reservation.min(effective)
+}
+
+/// Whether `SetVideoMemoryReservation` should be called for `target` given the
+/// previously applied reservation `last_reserved`.
+pub(crate) fn should_update_vram_reservation(last_reserved: u64, target: u64) -> bool {
+    target > 0 && (last_reserved == 0 || last_reserved.abs_diff(target) >= VRAM_RESERVE_HYSTERESIS_BYTES)
+}
+
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
@@ -315,6 +343,22 @@ mod tests {
         assert!(is_vram_capped(Some([16 * GIB, 14 * GIB, 0, 0]), cap));
         assert!(!is_vram_capped(Some([16 * GIB, 15 * GIB, 0, 0]), None));
         assert!(!is_vram_capped(None, cap));
+    }
+
+    #[test]
+    fn vram_reserve_target_clamps_to_available_and_cap_with_hysteresis() {
+        let cap = Some(DEFAULT_VRAM_CAP_MB * MIB);
+        // AvailableForReservation is smaller than cap -> reserve available.
+        assert_eq!(vram_reserve_target(16 * GIB, 8 * GIB, cap), 8 * GIB);
+        // Cap is smaller than AvailableForReservation -> clamp to cap.
+        assert_eq!(vram_reserve_target(16 * GIB, 15 * GIB, cap), DEFAULT_VRAM_CAP_MB * MIB);
+        // No cap -> clamp to budget.
+        assert_eq!(vram_reserve_target(12 * GIB, 14 * GIB, None), 12 * GIB);
+        // Hysteresis avoids thrashing on small deltas.
+        assert!(!should_update_vram_reservation(0, 0));
+        assert!(should_update_vram_reservation(0, 8 * GIB));
+        assert!(!should_update_vram_reservation(8 * GIB, 8 * GIB + 32 * MIB));
+        assert!(should_update_vram_reservation(8 * GIB, 8 * GIB + 64 * MIB));
     }
 
     #[test]
