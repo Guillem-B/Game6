@@ -572,6 +572,35 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    if submit_profile_on() {
+        static LAST_SHARED_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let last_log = LAST_SHARED_LOG.load(Ordering::Relaxed);
+        if now >= last_log + 5000
+            && LAST_SHARED_LOG
+                .compare_exchange(last_log, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let (shadow_buffers_shared, card_staging, loose_windows) =
+                crate::shadow::shared_breakdown_bytes();
+            let texture_staging_pool = crate::pool::memory()[1];
+            let scratch_spare = ALIVE[4].load(Ordering::Relaxed) >> 20;
+            let upload_pool = UPLOAD_POOL
+                .try_lock()
+                .map(|p| p.1 >> 20)
+                .unwrap_or(0);
+            let snapshot_pool = send::spare_bytes() >> 20;
+            tracing::info!(
+                "shared breakdown (MB): shadow_buffers_shared={}, card_staging={}, loose_windows={}, texture_staging_pool={}, scratch_spare={}, upload_pool={}, snapshot_pool={}",
+                shadow_buffers_shared >> 20,
+                card_staging >> 20,
+                loose_windows >> 20,
+                texture_staging_pool,
+                scratch_spare,
+                upload_pool,
+                snapshot_pool,
+            );
+        }
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all

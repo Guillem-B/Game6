@@ -133,6 +133,14 @@ fn kept() -> u64 {
     }
 }
 
+/// Total bytes of pooled snapshot upload memory currently held in `SPARE`.
+pub(super) fn spare_bytes() -> u64 {
+    SPARE
+        .try_lock()
+        .map(|spare| spare.iter().map(|m| m.size).sum())
+        .unwrap_or(0)
+}
+
 /// Drops excess pooled upload memory when RAM or commit headroom drops.
 pub(super) fn trim_spare() {
     let limit = kept();

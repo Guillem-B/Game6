@@ -6102,6 +6102,33 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
+/// Shared-memory bytes held by shadow buffers, card staging, and loose windows.
+/// Uses short read locks (only called periodically from `host::sweep()`).
+pub(crate) fn shared_breakdown_bytes() -> (u64, u64, u64) {
+    let mut buffers_shared = 0u64;
+    if let Ok(map) = BUFFERS.read() {
+        for entry in map.values() {
+            if let Some(s) = &entry.shadow
+                && s.card.is_none()
+                && s.place.is_none()
+                && !s.mapped
+            {
+                buffers_shared += s.len;
+            }
+        }
+    }
+    let card_staging = CARD_BYTES[0].load(Ordering::Relaxed) + WINDOW_CARD_BYTES.load(Ordering::Relaxed);
+    let mut loose_windows = 0u64;
+    if let Ok(map) = LOOSE.read() {
+        for s in map.values() {
+            if s.card.is_none() && s.place.is_none() && !s.mapped {
+                loose_windows += s.len;
+            }
+        }
+    }
+    (buffers_shared, card_staging, loose_windows)
+}
+
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
