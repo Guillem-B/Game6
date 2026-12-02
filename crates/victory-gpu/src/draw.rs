@@ -446,6 +446,14 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Last indirect arguments buffer shadow and the `shadow::buffers_epoch`
+    /// it was resolved at (`VICTORY_INDIRECT_FAST`).
+    indirect_args_epoch: u64,
+    indirect_args_shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    /// Last indirect count buffer shadow and the `shadow::buffers_epoch`
+    /// it was resolved at (`VICTORY_INDIRECT_FAST`).
+    indirect_count_epoch: u64,
+    indirect_count_shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -4643,18 +4651,56 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = crate::shadow::find_any(arguments, len) else {
-            why("arguments outside title buffers");
-            return false;
+        let fast = indirect_fast();
+        let buf_epoch = if fast { crate::shadow::buffers_changed() } else { 0 };
+        let args = if fast
+            && self.indirect_args_epoch == buf_epoch
+            && let Some(cached) = self.indirect_args_shadow.as_ref().filter(|s| {
+                let (start, slen) = s.span();
+                arguments
+                    .checked_add(len.max(1))
+                    .is_some_and(|end| arguments >= start && end <= start + slen)
+            })
+        {
+            cached.clone()
+        } else {
+            let Some(found) = crate::shadow::find_any(arguments, len) else {
+                why("arguments outside title buffers");
+                return false;
+            };
+            if fast {
+                self.indirect_args_epoch = buf_epoch;
+                self.indirect_args_shadow = Some(found.clone());
+            }
+            found
         };
         let counter = match count {
-            Some(at) => match crate::shadow::find_any(at, 4) {
-                Some(s) => Some((s, at)),
-                None => {
-                    why("count outside title buffers");
-                    return false;
+            Some(at) => {
+                if fast
+                    && self.indirect_count_epoch == buf_epoch
+                    && let Some(cached) = self.indirect_count_shadow.as_ref().filter(|s| {
+                        let (start, slen) = s.span();
+                        at.checked_add(4)
+                            .is_some_and(|end| at >= start && end <= start + slen)
+                    })
+                {
+                    Some((cached.clone(), at))
+                } else {
+                    match crate::shadow::find_any(at, 4) {
+                        Some(s) => {
+                            if fast {
+                                self.indirect_count_epoch = buf_epoch;
+                                self.indirect_count_shadow = Some(s.clone());
+                            }
+                            Some((s, at))
+                        }
+                        None => {
+                            why("count outside title buffers");
+                            return false;
+                        }
+                    }
                 }
-            },
+            }
             None => None,
         };
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
@@ -4882,34 +4928,60 @@ mod thread_tests {
     }
 }
 
+/// `VICTORY_INDIRECT_FAST=0`: disable the indirect execution fast-path caches
+/// (thread-local `host_signature` table and per-list arguments/count shadow cache).
+fn indirect_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_FAST").is_none_or(|v| v != "0"))
+}
+
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
 fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+    const LOCAL_CAP: usize = 16;
     thread_local! {
-        static LOCAL: std::cell::RefCell<Vec<((u32, u32), ID3D12CommandSignature)>> =
-            const { std::cell::RefCell::new(Vec::new()) };
+        static LOCAL: std::cell::RefCell<([Option<((u32, u32), ID3D12CommandSignature)>; LOCAL_CAP], usize)> =
+            const { std::cell::RefCell::new(([const { None }; LOCAL_CAP], 0)) };
     }
-    if let Some(s) = LOCAL.with(|local| {
-        local
-            .borrow()
-            .iter()
-            .find(|(k, _)| *k == (kind, stride))
-            .map(|(_, s)| s.clone())
-    }) {
-        return Some(s);
+    let fast = indirect_fast();
+    if fast {
+        if let Some(s) = LOCAL.with(|local| {
+            let (entries, len) = &*local.borrow();
+            entries[..*len]
+                .iter()
+                .flatten()
+                .find(|(k, _)| *k == (kind, stride))
+                .map(|(_, s)| s.clone())
+        }) {
+            return Some(s);
+        }
     }
+    let cache_local = |sig: &ID3D12CommandSignature| {
+        if !fast {
+            return;
+        }
+        LOCAL.with(|local| {
+            let (entries, len) = &mut *local.borrow_mut();
+            if entries[..*len]
+                .iter()
+                .flatten()
+                .any(|(k, _)| *k == (kind, stride))
+            {
+                return;
+            }
+            if *len < LOCAL_CAP {
+                entries[*len] = Some(((kind, stride), sig.clone()));
+                *len += 1;
+            }
+        });
+    };
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
         let s = s.clone();
-        LOCAL.with(|local| {
-            let mut local = local.borrow_mut();
-            if !local.iter().any(|(k, _)| *k == (kind, stride)) {
-                local.push(((kind, stride), s.clone()));
-            }
-        });
+        cache_local(&s);
         return Some(s);
     }
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
@@ -4937,12 +5009,7 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     }
     let signature = signature?;
     made.push(((kind, stride), signature.clone()));
-    LOCAL.with(|local| {
-        let mut local = local.borrow_mut();
-        if !local.iter().any(|(k, _)| *k == (kind, stride)) {
-            local.push(((kind, stride), signature.clone()));
-        }
-    });
+    cache_local(&signature);
     Some(signature)
 }
 
