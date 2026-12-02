@@ -6149,6 +6149,19 @@ pub(crate) fn shared_breakdown_bytes() -> (u64, u64, u64) {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// Reuse a live loose window starting at the same address with `len >= needed`
+/// instead of allocating another Shared D3D12 buffer (`VICTORY_WINDOW_REUSE`,
+/// on by default; `0` disables).
+fn window_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_REUSE").is_none_or(|v| v != "0"))
+}
+
+/// First live window in `map` with the same `start` and `len >= needed`.
+fn same_start_window<'a, T>(map: &'a BTreeMap<(u64, u64), T>, start: u64, needed: u64) -> Option<&'a T> {
+    map.range((start, needed)..=(start, u64::MAX)).next().map(|(_, v)| v)
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = if unsized_ask && !tails() {
@@ -6173,10 +6186,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    let reuse = window_reuse();
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        let hit = map
+            .get(&named)
+            .or_else(|| reuse.then(|| same_start_window(&map, named.0, named.1)).flatten());
+        if let Some(shadow) = hit {
             note(shadow);
             return Some(shadow.clone());
         }
@@ -6194,7 +6211,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     } else {
         named
     };
-    if let Some(shadow) = map.get(&(start, len)) {
+    let hit = map
+        .get(&(start, len))
+        .or_else(|| reuse.then(|| same_start_window(&map, start, len)).flatten());
+    if let Some(shadow) = hit {
         note(shadow);
         return Some(shadow.clone());
     }

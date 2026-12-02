@@ -612,6 +612,24 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// Default cap on live deferred-destruction objects in [`RETIRED`] before
+/// forcing an immediate drain / fence wait (`VICTORY_REAPER_LIMIT`).
+const REAPER_LIMIT: usize = 4096;
+
+/// Live objects currently queued across all [`RETIRED`] shards.
+static RETIRED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Configured [`REAPER_LIMIT`] (`VICTORY_REAPER_LIMIT`; `0` disables the cap).
+fn reaper_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_REAPER_LIMIT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(REAPER_LIMIT)
+    })
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -625,6 +643,11 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     retired().push_back((started, Retired::Any(Box::new(object))));
+    let count = RETIRED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    let limit = reaper_limit();
+    if limit > 0 && count >= limit {
+        reap_to_limit(limit);
+    }
 }
 
 /// [`retire`] for a resource.
@@ -638,6 +661,11 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     retired().push_back((started, Retired::Resource(object)));
+    let count = RETIRED_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    let limit = reaper_limit();
+    if limit > 0 && count >= limit {
+        reap_to_limit(limit);
+    }
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -654,22 +682,54 @@ fn bury_lag() -> u64 {
     })
 }
 
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
-fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
+/// Drops what waited for submissions up to `cutoff`.
+fn bury_up_to(cutoff: u64) {
     for part in &RETIRED {
         let done: Vec<(u64, Retired)> = {
             let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
-            let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+            let n = retired.iter().take_while(|(at, _)| *at <= cutoff).count();
             if n == 0 {
                 continue;
             }
+            RETIRED_COUNT.fetch_sub(n, Ordering::Relaxed);
             retired.drain(..n).collect()
         };
         drop(done);
     }
+}
+
+/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
+/// numbers come in order, but for threads that overtake each other: one of
+/// those is dropped a little later than it could be.
+fn bury(finished: u64) {
+    bury_up_to(finished.saturating_sub(bury_lag()));
+}
+
+/// Enforces [`REAPER_LIMIT`]: drains items already completed up to [`FINISHED`]
+/// (respecting [`bury_lag`]). Note that [`STARTED`]/[`FINISHED`] count
+/// submissions, which is a different counter from `Host::fence` (`*submitted`),
+/// so we never mix `GetCompletedValue()` with `STARTED`/`FINISHED` or pass
+/// `RETIRED` submission numbers to `SetEventOnCompletion`.
+fn reap_to_limit(_limit: usize) {
+    static REAPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if REAPING.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REAPING.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard;
+
+    if let Some(h) = host() {
+        // SAFETY: host fence is live; `u64::MAX` signals device removed.
+        if unsafe { h.fence.GetCompletedValue() } == u64::MAX {
+            return;
+        }
+    }
+    bury(FINISHED.load(Ordering::Acquire));
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
