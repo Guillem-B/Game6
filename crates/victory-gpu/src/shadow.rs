@@ -24,6 +24,76 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// Number of direct-mapped memo slots per shadow for large-range `ranged` queries
+/// (`VICTORY_RANGE_MEMO`, Etapa 20.3).
+const MEMO_SLOTS: usize = 64;
+
+/// Minimum range length (in bytes) eligible for `VICTORY_RANGE_MEMO`.
+const MEMO_MIN_LEN: usize = 4096;
+
+/// Whether large-range `ranged` lookups (> 4096 bytes) are memoized under
+/// `Shadow::copied` (on by default; `VICTORY_RANGE_MEMO=0` disables for A/B).
+fn range_memo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RANGE_MEMO").is_none_or(|v| v != "0"))
+}
+
+#[cfg(feature = "diagnostics")]
+static MEMO_ANSWERED: AtomicU64 = AtomicU64::new(0);
+
+/// Large-range queries answered from the per-shadow range memo since the last
+/// frame-rate line (`#[cfg(feature = "diagnostics")]` only).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn range_memo_answered() -> u64 {
+    MEMO_ANSWERED.swap(0, Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy)]
+struct MemoEntry {
+    from: usize,
+    to: usize,
+    seq: u64,
+    ranged: u64,
+}
+
+impl Default for MemoEntry {
+    fn default() -> Self {
+        Self { from: 0, to: 0, seq: u64::MAX, ranged: 0 }
+    }
+}
+
+#[inline]
+fn memo_slot(from: usize, to: usize) -> usize {
+    let h = (from.wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) ^ (to.wrapping_mul(0xBF58_476D_1CE4_E5B9usize));
+    (h ^ (h >> 32)) & (MEMO_SLOTS - 1)
+}
+
+/// Page copy timestamps and the optional large-range memo, protected together
+/// by `Shadow::copied` (`copy_lock`) so memo lookups never take a second lock.
+struct CopiedState {
+    pages: Vec<u64>,
+    memo: Option<Box<[MemoEntry; MEMO_SLOTS]>>,
+}
+
+impl CopiedState {
+    fn new(pages: usize) -> Self {
+        Self { pages: vec![0; pages], memo: None }
+    }
+}
+
+impl std::ops::Deref for CopiedState {
+    type Target = Vec<u64>;
+    fn deref(&self) -> &Self::Target {
+        &self.pages
+    }
+}
+
+impl std::ops::DerefMut for CopiedState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.pages
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -41,8 +111,9 @@ pub(crate) struct Shadow {
     start: u64,
     len: u64,
     /// Per page of title memory from `start`'s on: the write-watch asking
-    /// after which it was last copied (0: never).
-    copied: Mutex<Vec<u64>>,
+    /// after which it was last copied (0: never), paired with the large-range
+    /// memo (`copy_lock`).
+    copied: Mutex<CopiedState>,
     /// Number of pages in `copied` still at `0` (never copied).
     copied_unseen: AtomicUsize,
     /// Two ranges of title memory taken whole, the last one and the longest,
@@ -51,6 +122,9 @@ pub(crate) struct Shadow {
     /// `copied`'s lock.
     ranged: Mutex<[(usize, usize, u64); 2]>,
     has_ranged: AtomicBool,
+    /// SeqLock generation for `ranged` (even = stable, odd = updating): any
+    /// update to `ranged` advances `ranged_seq` and invalidates memo entries.
+    ranged_seq: AtomicU64,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Whether the copy's title memory is write-combined (`0` unknown, `1` no, `2` yes).
@@ -419,30 +493,34 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
-    {
-        // Said, with the numbers it was decided by: run 193 made 31 copies
-        // of 95 and no line named the others. The first 64, then every
-        // 32nd.
-        let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
-        let bytes = CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed) + size;
-        if n <= 64 || n.is_multiple_of(32) {
-            tracing::info!(
-                "no card copy for a title buffer of {} KiB: the card has {} MB in use of a budget of {} MB and a copy is made up to \
-                 {} MB; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
-                size >> 10,
-                used >> 20,
-                budget >> 20,
-                (budget / 100 * hundredths) >> 20,
-                CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
-                most >> 20,
-                n,
-                bytes >> 20,
-                crate::frame::current()
-            );
+    if let Some(mem @ [budget, used, ..]) = host.video_memory() {
+        let effective_budget = crate::residency::vram_effective_budget(budget);
+        if crate::residency::vram_capped(Some(mem))
+            || used + size > effective_budget / 100 * hundredths
+        {
+            // Said, with the numbers it was decided by: run 193 made 31 copies
+            // of 95 and no line named the others. The first 64, then every
+            // 32nd.
+            let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
+            let bytes = CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed) + size;
+            if n <= 64 || n.is_multiple_of(32) {
+                tracing::info!(
+                    "no card copy for a title buffer of {} KiB: the card has {} MB in use of a budget of {} MB (effective {} MB) and a copy is made up to \
+                     {} MB; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
+                    size >> 10,
+                    used >> 20,
+                    budget >> 20,
+                    effective_budget >> 20,
+                    (effective_budget / 100 * hundredths) >> 20,
+                    CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+                    most >> 20,
+                    n,
+                    bytes >> 20,
+                    crate::frame::current()
+                );
+            }
+            return None;
         }
-        return None;
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
@@ -695,7 +773,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             continue;
         };
         let written: std::collections::HashMap<usize, u64> = written.into_iter().collect();
-        let copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner()).pages.clone();
         for (i, &at) in copied.iter().enumerate() {
             let page = start / PAGE + i;
             if at == 0 || written.get(&page).is_some_and(|&w| w > at) {
@@ -2122,12 +2200,13 @@ fn land_echo() -> bool {
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Title memory the title asked for write-combined (the console's 0x400
-/// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
+/// protection bit) or strictly GPU-only (`PAGE_NOACCESS` + GPU access bits),
+/// as `[start, end)` ([`title_memory_write_combined`]).
 static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 
-/// The title asked for `[at, at + len)` write-combined: its CPU writes the
-/// memory and does not read it (reads of such memory are uncached on the
-/// console, the GDK's read-back memory is cacheable).
+/// The title asked for `[at, at + len)` write-combined or strictly GPU-only:
+/// its CPU does not read it (reads of WC memory are uncached on the console;
+/// GPU-only memory has no CPU access).
 pub fn title_memory_write_combined(at: usize, len: usize) {
     if len == 0 {
         return;
@@ -3004,6 +3083,20 @@ mod stale_tests {
 /// bytes.
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Idle CPU buffer mirrors evicted since the start (`VICTORY_MIRROR_EVICT`),
+/// and their bytes.
+static LET_GO_MIRRORS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Accumulated `(count, bytes)` of idle CPU buffer mirrors evicted since the
+/// start.
+#[allow(dead_code)]
+pub(crate) fn mirror_evict_stats() -> (u64, u64) {
+    (
+        LET_GO_MIRRORS[0].load(Ordering::Relaxed),
+        LET_GO_MIRRORS[1].load(Ordering::Relaxed),
+    )
+}
+
 /// For the memory line: the windows let go since the start and their
 /// bytes, and of the bytes of the windows alive, how many lie between the
 /// lowest and the highest address ever asked for in each.
@@ -3111,6 +3204,19 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 ///   it through a slot made earlier;
 /// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
 ///
+/// Milliseconds an idle VRAM-backed window of title memory (`card` or `mapped`)
+/// is kept before [`let_go_idle`] lets it go (`VICTORY_CARD_WINDOW_IDLE_MS`,
+/// default 30000 ms; 0 disables). Integrated with `VICTORY_POOL_RECLAIM`.
+pub(crate) fn card_window_idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_CARD_WINDOW_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(30_000)
+    })
+}
+
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
@@ -3138,38 +3244,52 @@ pub(crate) fn let_go_idle() {
     }
     if crate::residency::critical_commit() {
         idle_ms = idle_ms.min(500);
-    } else if crate::residency::pressured() {
+    } else if crate::residency::pressured() || crate::residency::vram_capped_lately() {
         idle_ms = idle_ms.min(1_000);
     }
+    let card_idle_ms = if crate::residency::vram_capped_lately() {
+        Some(1_000)
+    } else if crate::pool::reclaim_on() {
+        let ms = card_window_idle_ms();
+        (ms > 0).then_some(ms)
+    } else {
+        None
+    };
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
-        }
-        let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(&key, s)| {
-                (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
-            })
-            .collect();
-        eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
-        let victims = if keep == u64::MAX {
-            (0..eligible.len()).collect()
+            Vec::new()
         } else {
-            let entries: Vec<(u64, u64, usize)> = eligible
+            let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
                 .iter()
-                .map(|&(used, _, id, len)| (used, len, id))
+                .filter(|(_, s)| {
+                    let threshold = if s.card.is_some() || s.mapped {
+                        card_idle_ms.map_or(idle_ms, |ms| idle_ms.min(ms))
+                    } else {
+                        idle_ms
+                    };
+                    Arc::strong_count(s) == 1
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), threshold, IDLE_FRAMES)
+                        && crate::host::references(&s.buffer) == 1
+                })
+                .map(|(&key, s)| {
+                    (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
+                })
                 .collect();
-            window_victims(&entries, keep)
-        };
-        victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
+            eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
+            let victims = if keep == u64::MAX {
+                (0..eligible.len()).collect()
+            } else {
+                let entries: Vec<(u64, u64, usize)> = eligible
+                    .iter()
+                    .map(|&(used, _, id, len)| (used, len, id))
+                    .collect();
+                window_victims(&entries, keep)
+            };
+            victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
+        }
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -3183,6 +3303,57 @@ pub(crate) fn let_go_idle() {
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
         crate::host::retire(shadow);
+    }
+    // Etapa 21.3: evict idle CPU mirrors of title buffers (`BUFFERS`) that no
+    // list, flight, or descriptor slot holds, reducing `private` RAM retention
+    // even beyond the `< 3 GiB` throttle.
+    if crate::residency::mirror_evict_on() {
+        let mirror_idle = idle_ms.min(crate::residency::mirror_idle_ms());
+        let gone_buffers: Vec<Arc<Shadow>> = {
+            // `buffers()` advances `BUFFERS_CHANGED` with `SeqCst`, invalidating
+            // per-thread `FOUND` caches so no thread can upgrade a copy we take.
+            let mut map = buffers();
+            let mut out = Vec::new();
+            for entry in map.values_mut() {
+                let evict = entry.shadow.as_ref().is_some_and(|s| {
+                    s.place.is_none()
+                        && Arc::strong_count(s) == 1
+                        && !s.has_pending.load(Ordering::Relaxed)
+                        && crate::host::long_ago(
+                            s.used.load(Ordering::Relaxed),
+                            mirror_idle,
+                            IDLE_FRAMES,
+                        )
+                        && crate::host::references(&s.buffer) == 1
+                        && s.card
+                            .as_ref()
+                            .is_none_or(|c| crate::host::references(&c.staging) == 1)
+                });
+                if evict && let Some(shadow) = entry.shadow.take() {
+                    out.push(shadow);
+                }
+            }
+            out
+        };
+        if !gone_buffers.is_empty() {
+            let (went, bytes) = (
+                gone_buffers.len(),
+                gone_buffers.iter().map(|s| s.len).sum::<u64>(),
+            );
+            crate::host::trail(|| {
+                format!(
+                    "sweep: {went} idle CPU buffer mirrors let go ({} KiB), held by no list and no slot",
+                    bytes >> 10
+                )
+            });
+            for shadow in gone_buffers {
+                LET_GO[0].fetch_add(1, Ordering::Relaxed);
+                LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+                LET_GO_MIRRORS[0].fetch_add(1, Ordering::Relaxed);
+                LET_GO_MIRRORS[1].fetch_add(shadow.len, Ordering::Relaxed);
+                crate::host::retire(shadow);
+            }
+        }
     }
 }
 
@@ -3315,10 +3486,11 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(vec![0; pages as usize]),
+            copied: Mutex::new(CopiedState::new(pages as usize)),
             copied_unseen: AtomicUsize::new(pages as usize),
             ranged: Mutex::default(),
             has_ranged: AtomicBool::new(false),
+            ranged_seq: AtomicU64::new(0),
             watched: AtomicU8::new(0),
             wc: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -4189,8 +4361,9 @@ impl Shadow {
         {
             return false;
         }
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged = self.ranged_with_memo(&mut copied, from, to);
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, ranged);
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4202,12 +4375,56 @@ impl Shadow {
 
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
-    fn ranged(&self, from: usize, to: usize) -> u64 {
+    fn ranged_uncached(&self, from: usize, to: usize) -> u64 {
+        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+    }
+
+    /// [`Shadow::ranged_uncached`] with the `VICTORY_RANGE_MEMO` direct-mapped
+    /// cache (`MEMO_SLOTS = 64`) for ranges with `len > 4096`, validated
+    /// against `ranged_seq` (SeqLock) under the caller's `copied` lock
+    /// (`copy_lock`) so hits avoid acquiring `self.ranged` (zero double-lock).
+    fn ranged_with_memo(&self, copied: &mut CopiedState, from: usize, to: usize) -> u64 {
         if !self.has_ranged.load(Ordering::Acquire) {
             return 0;
         }
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        if range_memo_on() && to.saturating_sub(from) > MEMO_MIN_LEN {
+            let seq = self.ranged_seq.load(Ordering::Acquire);
+            let slot = memo_slot(from, to);
+            if seq & 1 == 0
+                && let Some(memo) = copied.memo.as_deref()
+            {
+                let entry = memo[slot];
+                if entry.seq == seq && entry.from == from && entry.to == to {
+                    #[cfg(feature = "diagnostics")]
+                    MEMO_ANSWERED.fetch_add(1, Ordering::Relaxed);
+                    return entry.ranged;
+                }
+            }
+            let val = self.ranged_uncached(from, to);
+            if seq & 1 == 0 && self.ranged_seq.load(Ordering::Acquire) == seq {
+                let memo = copied.memo.get_or_insert_with(|| Box::new([MemoEntry::default(); MEMO_SLOTS]));
+                memo[slot] = MemoEntry { from, to, seq, ranged: val };
+            }
+            return val;
+        }
+        self.ranged_uncached(from, to)
+    }
+
+    /// Records `[from, to)` as taken whole at `now` and advances `ranged_seq`
+    /// (SeqLock), invalidating stale memo entries in O(1). Caller holds
+    /// `copied`'s lock (`copy_lock`).
+    fn note_ranged(&self, from: usize, to: usize, now: u64) {
+        self.ranged_seq.fetch_add(1, Ordering::Release);
+        {
+            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            ranged[0] = (from, to, now);
+            if to - from >= ranged[1].1 - ranged[1].0 {
+                ranged[1] = (from, to, now);
+            }
+            self.has_ranged.store(true, Ordering::Release);
+        }
+        self.ranged_seq.fetch_add(1, Ordering::Release);
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -4325,12 +4542,7 @@ impl Shadow {
             }
             if crate::watch::light() {
                 let _copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-                ranged[0] = (from, to, now);
-                if to - from >= ranged[1].1 - ranged[1].0 {
-                    ranged[1] = (from, to, now);
-                }
-                self.has_ranged.store(true, Ordering::Release);
+                self.note_ranged(from, to, now);
             }
             return 0;
         }
@@ -4342,7 +4554,7 @@ impl Shadow {
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
-        let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+        let ranged = if crate::watch::light() { self.ranged_with_memo(&mut copied, from, to) } else { 0 };
         thread_local! {
             static RUNS: std::cell::Cell<Vec<(usize, usize, bool)>> = const { std::cell::Cell::new(Vec::new()) };
             static AGAIN_AT: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
@@ -4431,12 +4643,7 @@ impl Shadow {
         RUNS.set(out);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
-            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
-            }
-            self.has_ranged.store(true, Ordering::Release);
+            self.note_ranged(from, to, now);
         }
         bytes
     }
@@ -5499,6 +5706,10 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
+        let now = crate::host::moment();
+        if shadow.used.load(Ordering::Relaxed) != now {
+            shadow.used.store(now, Ordering::Relaxed);
+        }
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
@@ -5507,6 +5718,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
             Some((_, Entry { shadow: Some(shadow), .. })) => {
+                let now = crate::host::moment();
+                if shadow.used.load(Ordering::Relaxed) != now {
+                    shadow.used.store(now, Ordering::Relaxed);
+                }
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);

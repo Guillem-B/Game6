@@ -489,6 +489,7 @@ plain! {
     TOPOLOGY topology = state::topology, (v: u32);
     STENCIL_REF stencil_ref = state::stencil_ref, (v: u32);
     DEPTH_BOUNDS depth_bounds = state::depth_bounds, (min: f32, max: f32);
+    SAMPLE_MASK sample_mask = state::sample_mask, (mask: u64);
     COMPUTE_TABLE compute_table = state::compute_table, (slot: u32, handle: u64);
     GRAPHICS_TABLE graphics_table = state::graphics_table, (slot: u32, handle: u64);
     COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
@@ -905,6 +906,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         i += 1;
     }
     if newer {
+        f[142] = sample_mask as *const ();
         f[146] = barrier_groups as *const ();
         f[148] = allocate_upload as *const ();
     }

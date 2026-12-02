@@ -609,6 +609,15 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line: refusal counts by reason (`why`), populated
+/// only on the refusal path and drained in [`log`] when `DONE[3] > 0`.
+static REFUSED_REASONS: Mutex<Option<std::collections::HashMap<&'static str, u64>>> = Mutex::new(None);
+
+fn record_refused(why: &'static str) {
+    let mut reasons = REFUSED_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+    *reasons.get_or_insert_with(Default::default).entry(why).or_insert(0) += 1;
+}
+
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
@@ -675,9 +684,9 @@ impl Host {
             Ok(taken) => taken,
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
+                record_refused(why);
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
                 None
             }
         }
@@ -900,16 +909,43 @@ pub(super) fn log(frames: f64) {
     if stage() == 0 {
         return;
     }
-    let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::info!(
-        "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
-        stage(),
-        d[0],
-        d[1],
-        d[2] / 1024.0,
-        d[3],
-    );
+    let raw: [u64; 4] = std::array::from_fn(|i| DONE[i].swap(0, Ordering::Relaxed));
+    let d: [f64; 4] = raw.map(|n| n as f64 / frames);
+    if raw[3] > 0 {
+        let mut reasons: Vec<_> = REFUSED_REASONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        reasons.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let summary = reasons
+            .into_iter()
+            .map(|(why, count)| format!("{why}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::info!(
+            "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
+             copies, {:.1} KB; {:.2} submissions refused and waited; reasons: {}",
+            stage(),
+            d[0],
+            d[1],
+            d[2] / 1024.0,
+            d[3],
+            summary,
+        );
+    } else {
+        tracing::info!(
+            "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
+             copies, {:.1} KB; {:.2} submissions refused and waited",
+            stage(),
+            d[0],
+            d[1],
+            d[2] / 1024.0,
+            d[3],
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let r: Vec<f64> = place::READERS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();

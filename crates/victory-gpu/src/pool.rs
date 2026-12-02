@@ -54,11 +54,15 @@ pub(crate) fn reclaim_on() -> bool {
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    let vram_capped = crate::residency::vram_capped(memory);
     if !crate::residency::on() {
-        let limit = spares(memory, crate::host::keep_freed());
+        let limit = if vram_capped {
+            0
+        } else {
+            spares(memory, crate::host::keep_freed())
+        };
         SPARES.store(limit, Ordering::Relaxed);
-        if reclaim_on()
-            && limit < SPARE_KEPT
+        if (vram_capped || (reclaim_on() && limit < SPARE_KEPT))
             && let Ok(mut pool) = TEXTURES.try_lock()
         {
             pool.reclaim(now(), limit, true);
@@ -69,7 +73,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // spares while the system is short of memory, and idle blocks let go now,
     // not at the pool's next allocation.)
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let limit = if vram_capped {
+        0
+    } else {
+        spares(memory, crate::host::keep_freed() && !pressure)
+    };
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     if let Ok(mut pool) = TEXTURES.try_lock() {
@@ -78,7 +86,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
-        } else if pressure {
+        } else if pressure || vram_capped {
             1
         } else {
             limit
@@ -89,7 +97,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) => {
+            let effective = crate::residency::vram_effective_budget(budget);
+            if keep && u128::from(used) * 100 < u128::from(effective) * 85 {
+                SPARE_KEPT
+            } else {
+                SPARE
+            }
+        }
         _ => SPARE,
     }
 }
@@ -106,6 +121,11 @@ fn now() -> u64 {
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
+}
+
+fn best_fit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_BEST_FIT").is_some_and(|v| v == "1"))
 }
 
 /// How many blocks of textures are made ahead, so that one has been there
@@ -159,12 +179,36 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+    /// The first free hole that fits `len` bytes at a multiple of `align` (first-fit).
+    fn first_fit(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        for (&start, &size) in &self.0 {
             let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
+            if at.checked_add(len).is_some_and(|end| end <= start + size) {
+                return Some((start, size, at));
+            }
+        }
+        None
+    }
+
+    /// The smallest free hole that fits `len` bytes at a multiple of `align`
+    /// (best-fit, stopping immediately on an exact match).
+    fn best_fit(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        let mut best: Option<(u64, u64, u64)> = None;
+        for (&start, &size) in &self.0 {
+            let at = start.next_multiple_of(align);
+            if at.checked_add(len).is_some_and(|end| end <= start + size) {
+                if size == len {
+                    return Some((start, size, at));
+                }
+                if best.is_none_or(|(_, best_size, _)| size < best_size) {
+                    best = Some((start, size, at));
+                }
+            }
+        }
+        best
+    }
+
+    fn take_at(&mut self, start: u64, size: u64, at: u64, len: u64) -> u64 {
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -172,7 +216,18 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
-        Some(at)
+        at
+    }
+
+    /// Place for `len` bytes at a multiple of `align` (first-fit by default,
+    /// or best-fit when `VICTORY_POOL_BEST_FIT=1`).
+    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        let (start, size, at) = if best_fit_on() {
+            self.best_fit(len, align)?
+        } else {
+            self.first_fit(len, align)?
+        };
+        Some(self.take_at(start, size, at, len))
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -254,16 +309,38 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        let mut found = if best_fit_on() {
+            // Best-fit across ripe blocks (never counting resting pieces, which
+            // remain outside `block.free` until `REST` elapses), stopping on exact
+            // match so existing VRAM holes are filled before growing or spilling.
+            let mut best: Option<(usize, u64, u64, u64)> = None;
+            for (i, block) in self.blocks.iter().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && let Some((start, size, at)) = block.free.best_fit(len, align)
+                {
+                    if size == len {
+                        best = Some((i, start, size, at));
+                        break;
+                    }
+                    if best.is_none_or(|(_, _, best_size, _)| size < best_size) {
+                        best = Some((i, start, size, at));
+                    }
+                }
             }
-        }
+            best.map(|(i, start, size, at)| {
+                let at = self.blocks[i].as_mut().unwrap().free.take_at(start, size, at, len);
+                (i, at)
+            })
+        } else {
+            self.blocks.iter_mut().enumerate().find_map(|(i, block)| {
+                let block = block.as_mut()?;
+                if !ripe.is(block) {
+                    return None;
+                }
+                Some((i, block.free.take(len, align)?))
+            })
+        };
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
@@ -798,6 +875,28 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    #[test]
+    fn ranges_first_fit_and_best_fit() {
+        let mut r = Ranges::new(1024);
+        // Carve holes: [0..256] (256), [256..384] (used), [384..512] (128), [512..640] (used), [640..1024] (384).
+        assert_eq!(r.take(256, 64), Some(0));
+        assert_eq!(r.take(128, 64), Some(256));
+        assert_eq!(r.take(128, 64), Some(384));
+        assert_eq!(r.take(128, 64), Some(512));
+        r.give(0, 256);
+        r.give(384, 128);
+        // First-fit for 128 bytes picks the first hole at 0.
+        assert_eq!(r.first_fit(128, 64), Some((0, 256, 0)));
+        // Best-fit for 128 bytes picks the exact 128-byte hole at 384, not the 256-byte hole at 0.
+        let (start, size, at) = r.best_fit(128, 64).unwrap();
+        assert_eq!((start, size, at), (384, 128, 384));
+        assert_eq!(r.take_at(start, size, at, 128), 384);
+        // Best-fit for 192 bytes picks the 256-byte hole at 0, not the 384-byte hole at 640.
+        let (start, size, at) = r.best_fit(192, 64).unwrap();
+        assert_eq!((start, size, at), (0, 256, 0));
+        assert_eq!(r.take_at(start, size, at, 192), 0);
     }
 
     #[test]

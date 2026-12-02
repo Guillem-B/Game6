@@ -20,6 +20,8 @@ const LONGEST: Duration = Duration::from_secs(180);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
+/// Retry rounds for pipelines whose worker exited early before marking them bad.
+const RETRY_ROUNDS: usize = 5;
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
@@ -120,43 +122,59 @@ fn run_batches(
     each: impl Fn(usize, f64, bool) + Sync,
     bad: impl Fn(usize, String) + Sync,
 ) -> Result<()> {
-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
-    let next = AtomicUsize::new(0);
-    // Stop launching workers after a setup failure. In-flight workers can still report.
-    let failure = OnceLock::new();
-    std::thread::scope(|s| {
-        for _ in 0..jobs.min(chunks.len()) {
-            s.spawn(|| {
-                while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let mut rest = chunk;
-                    while !rest.is_empty() {
-                        if failure.get().is_some() {
-                            return;
-                        }
-                        let outcome = start(rest)
-                            .context("could not start warm worker")
-                            .and_then(|process| child(process, &each));
-                        match outcome {
-                            Ok(Some((made, why))) => {
-                                let remaining = &rest[made.min(rest.len())..];
-                                let Some((&n, after)) = remaining.split_first() else {
-                                    break;
-                                };
-                                bad(n, why);
-                                rest = after;
-                            }
-                            Ok(None) => break,
-                            Err(error) => {
-                                let _ = failure.set(error);
+    let mut pending = all.to_vec();
+    for round in 0..=RETRY_ROUNDS {
+        if pending.is_empty() {
+            break;
+        }
+        let chunk_size = if round == 0 { AT_ONCE } else { 1 };
+        let chunks: Vec<&[usize]> = pending.chunks(chunk_size).collect();
+        let next = AtomicUsize::new(0);
+        // Stop launching workers after a setup failure. In-flight workers can still report.
+        let failure = OnceLock::new();
+        let retry = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..jobs.min(chunks.len()) {
+                s.spawn(|| {
+                    while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let mut rest = chunk;
+                        while !rest.is_empty() {
+                            if failure.get().is_some() {
                                 return;
+                            }
+                            let outcome = start(rest)
+                                .context("could not start warm worker")
+                                .and_then(|process| child(process, &each));
+                            match outcome {
+                                Ok(Some((made, why))) => {
+                                    let remaining = &rest[made.min(rest.len())..];
+                                    let Some((&n, after)) = remaining.split_first() else {
+                                        break;
+                                    };
+                                    if round == RETRY_ROUNDS {
+                                        bad(n, why);
+                                    } else {
+                                        lock(&retry).push(n);
+                                    }
+                                    rest = after;
+                                }
+                                Ok(None) => break,
+                                Err(error) => {
+                                    let _ = failure.set(error);
+                                    return;
+                                }
                             }
                         }
                     }
-                }
-            });
+                });
+            }
+        });
+        if let Some(error) = failure.into_inner() {
+            return Err(error);
         }
-    });
-    failure.into_inner().map_or(Ok(()), Err)
+        pending = retry.into_inner().unwrap_or_else(|e| e.into_inner());
+    }
+    Ok(())
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -302,26 +320,68 @@ mod tests {
     }
 
     #[test]
-    fn worker_exit_records_the_failed_pipeline_and_resumes() {
+    fn worker_exit_retries_up_to_five_rounds_before_recording_bad() {
         let done = Mutex::new(Vec::new());
         let bad = Mutex::new(Vec::new());
+        let attempts_8 = AtomicUsize::new(0);
         run_batches(
             &[7, 8, 9],
             1,
             |rest| match rest {
-                [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
+                [7, 8, 9] => {
+                    attempts_8.fetch_add(1, Ordering::Relaxed);
+                    fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped())
+                }
                 [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
+                [8] => {
+                    attempts_8.fetch_add(1, Ordering::Relaxed);
+                    fake_child("exit /b 7", Stdio::piped())
+                }
                 _ => panic!("unexpected batch {rest:?}"),
             },
             |n, ms, there| lock(&done).push((n, ms, there)),
             |n, why| lock(&bad).push((n, why)),
         )
         .unwrap();
+        assert_eq!(attempts_8.load(Ordering::Relaxed), 1 + RETRY_ROUNDS);
         assert_eq!(*lock(&done), [(7, 3.5, true), (9, 2.0, false)]);
         let bad = lock(&bad);
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].0, 8);
         assert!(!bad[0].1.is_empty());
+    }
+
+    #[test]
+    fn worker_exit_succeeds_within_retry_rounds() {
+        let done = Mutex::new(Vec::new());
+        let bad = Mutex::new(Vec::new());
+        let attempts_8 = AtomicUsize::new(0);
+        run_batches(
+            &[7, 8, 9],
+            1,
+            |rest| match rest {
+                [7, 8, 9] => {
+                    attempts_8.fetch_add(1, Ordering::Relaxed);
+                    fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped())
+                }
+                [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
+                [8] => {
+                    let n = attempts_8.fetch_add(1, Ordering::Relaxed);
+                    if n < 3 {
+                        fake_child("exit /b 7", Stdio::piped())
+                    } else {
+                        fake_child("echo made 8 1.5 1", Stdio::piped())
+                    }
+                }
+                _ => panic!("unexpected batch {rest:?}"),
+            },
+            |n, ms, there| lock(&done).push((n, ms, there)),
+            |n, why| lock(&bad).push((n, why)),
+        )
+        .unwrap();
+        assert_eq!(attempts_8.load(Ordering::Relaxed), 4);
+        assert_eq!(*lock(&done), [(7, 3.5, true), (9, 2.0, false), (8, 1.5, true)]);
+        assert!(lock(&bad).is_empty());
     }
 
     #[test]

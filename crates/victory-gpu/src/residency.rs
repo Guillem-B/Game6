@@ -22,7 +22,12 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY").is_some_and(|v| v == "1"))
 }
 const GIB: u64 = 1 << 30;
+/// Default explicit local-VRAM hard cap (~13.5 GiB = 13,824 MiB) to complement
+/// the 85 % `pool::room` trigger and avoid DXGI device-lost under `-Fsr4K`.
+const DEFAULT_VRAM_CAP_MB: u64 = 13_824;
+
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+static VRAM_CAPPED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -178,6 +183,114 @@ pub(crate) fn critical_commit() -> bool {
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
 }
 
+/// Whether idle CPU mirrors of title buffers (`shadow::BUFFERS`) are evicted
+/// during `shadow::let_go_idle` to lower `private` RAM retention (on by
+/// default; `VICTORY_MIRROR_EVICT=0` disables).
+pub(crate) fn mirror_evict_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MIRROR_EVICT").is_none_or(|v| v != "0"))
+}
+
+/// Pure helper computing the idle eviction threshold (in milliseconds) for
+/// CPU buffer mirrors given current residency/RAM state and an optional user
+/// override (`VICTORY_MIRROR_IDLE_MS`).
+fn resolve_mirror_idle_ms(
+    override_ms: Option<u64>,
+    critical: bool,
+    pressure: bool,
+    limited: bool,
+    vram_capped: bool,
+) -> u64 {
+    let base = override_ms.unwrap_or(if limited { 10_000 } else { 20_000 });
+    if critical {
+        base.min(500)
+    } else if pressure || vram_capped {
+        base.min(2_000)
+    } else {
+        base
+    }
+}
+
+/// Idle threshold (in ms) after which an unreferenced CPU mirror in
+/// `shadow::BUFFERS` may be evicted. Configurable via `VICTORY_MIRROR_IDLE_MS`.
+pub(crate) fn mirror_idle_ms() -> u64 {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    let override_ms = *OVERRIDE.get_or_init(|| {
+        std::env::var("VICTORY_MIRROR_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+    });
+    resolve_mirror_idle_ms(
+        override_ms,
+        critical_commit(),
+        pressured(),
+        limited_host_ram(),
+        vram_capped_lately(),
+    )
+}
+
+/// Explicit local-VRAM hard cap in bytes (`VICTORY_VRAM_CAP_MB`, default
+/// `13824` MiB = 13.5 GiB; `0` disables).
+pub(crate) fn vram_cap_bytes() -> Option<u64> {
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_VRAM_CAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_VRAM_CAP_MB);
+        (mb > 0).then(|| mb.saturating_mul(MIB))
+    })
+}
+
+/// Effective local VRAM budget clamped by the explicit VRAM cap (if enabled).
+pub(crate) fn vram_effective_budget(budget: u64) -> u64 {
+    match vram_cap_bytes() {
+        Some(cap) => budget.min(cap),
+        None => budget,
+    }
+}
+
+fn is_vram_capped(memory: Option<[u64; 4]>, cap: Option<u64>) -> bool {
+    match (memory, cap) {
+        (Some([_budget, used, ..]), Some(cap)) => used >= cap,
+        _ => false,
+    }
+}
+
+/// True when local VRAM usage has reached or exceeded the explicit hard cap
+/// (`VICTORY_VRAM_CAP_MB`, default ~13.5 GiB). Also refreshes the cached
+/// `VRAM_CAPPED` flag for fast-path callers.
+pub(crate) fn vram_capped(memory: Option<[u64; 4]>) -> bool {
+    let capped = is_vram_capped(memory, vram_cap_bytes());
+    let was = VRAM_CAPPED.swap(capped, Ordering::Relaxed);
+    if capped && !was {
+        if let Some([budget, used, ..]) = memory {
+            tracing::warn!(
+                frame = crate::frame::current(),
+                vram_used_mib = used >> 20,
+                vram_budget_mib = budget >> 20,
+                vram_cap_mib = vram_cap_bytes().unwrap_or(0) >> 20,
+                "explicit VRAM cap reached: enforcing backpressure and pool reclaim"
+            );
+        }
+    } else if !capped && was {
+        if let Some([budget, used, ..]) = memory {
+            tracing::info!(
+                vram_used_mib = used >> 20,
+                vram_budget_mib = budget >> 20,
+                "explicit VRAM cap pressure cleared"
+            );
+        }
+    }
+    capped
+}
+
+/// Cached result of the most recent [`vram_capped`] check.
+pub(crate) fn vram_capped_lately() -> bool {
+    VRAM_CAPPED.load(Ordering::Relaxed)
+}
+
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
@@ -193,6 +306,26 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vram_cap_enforces_hard_ceiling_and_clamps_budget() {
+        let cap = Some(DEFAULT_VRAM_CAP_MB * MIB);
+        assert!(!is_vram_capped(Some([16 * GIB, 13 * GIB, 0, 0]), cap));
+        assert!(is_vram_capped(Some([16 * GIB, DEFAULT_VRAM_CAP_MB * MIB, 0, 0]), cap));
+        assert!(is_vram_capped(Some([16 * GIB, 14 * GIB, 0, 0]), cap));
+        assert!(!is_vram_capped(Some([16 * GIB, 15 * GIB, 0, 0]), None));
+        assert!(!is_vram_capped(None, cap));
+    }
+
+    #[test]
+    fn mirror_idle_threshold_tightens_under_pressure_and_vram_cap() {
+        assert_eq!(resolve_mirror_idle_ms(None, false, false, false, false), 20_000);
+        assert_eq!(resolve_mirror_idle_ms(None, false, false, true, false), 10_000);
+        assert_eq!(resolve_mirror_idle_ms(None, false, true, false, false), 2_000);
+        assert_eq!(resolve_mirror_idle_ms(None, false, false, false, true), 2_000);
+        assert_eq!(resolve_mirror_idle_ms(None, true, true, true, true), 500);
+        assert_eq!(resolve_mirror_idle_ms(Some(1_000), false, true, false, false), 1_000);
+    }
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {

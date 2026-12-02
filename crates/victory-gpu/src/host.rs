@@ -866,14 +866,55 @@ pub(crate) fn add_front_watch_us(us: u64) {
     FRONT_PROF[1].fetch_add(us, Ordering::Relaxed);
 }
 
+/// Breakdown of `front copy` (`VICTORY_SUBMIT_PROFILE=1`):
+/// [0]=watch_lock_journal_ns (`JOURNAL` + `Notes` shards),
+/// [1]=watch_lock_guards_ns (`GUARDS`),
+/// [2]=watch_lock_asking_ns (`ASKING`),
+/// [3]=copy_mapped_ns,
+/// [4]=copy_mapped_bytes.
+static FRONT_COPY_PROF: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+pub(crate) fn add_watch_lock_ns(slot: usize, ns: u64) {
+    FRONT_COPY_PROF[slot].fetch_add(ns, Ordering::Relaxed);
+}
+
 /// Release-compatible breakdown of `submit_inner` (`VICTORY_SUBMIT_PROFILE=1`):
 /// [0]=ask_once, [1]=stale, [2]=front, [3]=deferred, [4]=prelude, [5]=fill,
 /// [6]=flush, [7]=snap, [8]=card, [9]=heaps, [10]=send (all ns), [11]=preludes count,
 /// [12]=front_plan (ns), [13]=front_copy (ns).
 static SUBMIT_PROF: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
 
+fn metrics_csv_writer() -> Option<&'static (std::time::Instant, Mutex<std::io::BufWriter<std::fs::File>>)> {
+    static WRITER: OnceLock<Option<(std::time::Instant, Mutex<std::io::BufWriter<std::fs::File>>)>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let path = std::env::var_os("VICTORY_METRICS_CSV")?;
+            if path.is_empty() {
+                return None;
+            }
+            let file = match std::fs::File::create(&path) {
+                Ok(f) => f,
+                Err(e) => {
+                    tracing::warn!("VICTORY_METRICS_CSV: failed to create {:?}: {e}", path);
+                    return None;
+                }
+            };
+            let mut writer = std::io::BufWriter::new(file);
+            let _ = std::io::Write::write_all(
+                &mut writer,
+                b"elapsed_s,submit_ms,ask_once_ms,front_ms,front_plan_ms,front_copy_ms,deferred_ms,heaps_ms,send_ms,working_mb,private_mb,free_phys_mb,commit_free_mb,vram_used_mb,vram_budget_mb,shared_used_mb,pool_free_mb,mirrors_evicted_count,mirrors_evicted_mb\n",
+            );
+            let _ = std::io::Write::flush(&mut writer);
+            Some((std::time::Instant::now(), Mutex::new(writer)))
+        })
+        .as_ref()
+}
+
 fn submit_profile_line(frames: f64) {
-    if !submit_profile_on() {
+    let profile_on = submit_profile_on();
+    let csv = metrics_csv_writer();
+    if !profile_on && csv.is_none() {
         return;
     }
     let ms = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
@@ -882,20 +923,55 @@ fn submit_profile_line(frames: f64) {
     let preludes = SUBMIT_PROF[11].swap(0, Ordering::Relaxed) as f64 / frames;
     let front_plan = SUBMIT_PROF[12].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let front_copy = SUBMIT_PROF[13].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-    tracing::info!(
-        "submit profile per frame (VICTORY_SUBMIT_PROFILE=1): total {total:.1} ms = ask_once {:.1}, stale {:.1}, front {:.1} (plan {front_plan:.1} + copy {front_copy:.1}), deferred {:.1}, prelude {:.1} ({preludes:.0} preludes), fill {:.1}, flush {:.1}, snap {:.1}, card {:.1}, heaps {:.1}, send {:.1}",
-        ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ms[6], ms[7], ms[8], ms[9], ms[10]
-    );
-    if let Some((working, private, free, commit, _, _)) = ram_sample() {
+    let watch_journal_ms = FRONT_COPY_PROF[0].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+    let watch_guards_ms = FRONT_COPY_PROF[1].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+    let watch_asking_ms = FRONT_COPY_PROF[2].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+    let watch_lock_ms = watch_journal_ms + watch_guards_ms + watch_asking_ms;
+    let copy_mapped_ms = FRONT_COPY_PROF[3].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+    let copy_mapped_mb = FRONT_COPY_PROF[4].swap(0, Ordering::Relaxed) as f64 / (1024.0 * 1024.0) / frames;
+    let ram = ram_sample();
+    if profile_on {
         tracing::info!(
-            "memory profile (VICTORY_SUBMIT_PROFILE=1): working {} MB, private {} MB, free_phys {} MB, commit_headroom {} MB",
-            working >> 20,
-            private >> 20,
-            free >> 20,
-            commit >> 20,
+            "submit profile per frame (VICTORY_SUBMIT_PROFILE=1): total {total:.1} ms = ask_once {:.1}, stale {:.1}, front {:.1} (plan {front_plan:.1} + copy {front_copy:.1}), deferred {:.1}, prelude {:.1} ({preludes:.0} preludes), fill {:.1}, flush {:.1}, snap {:.1}, card {:.1}, heaps {:.1}, send {:.1}",
+            ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ms[6], ms[7], ms[8], ms[9], ms[10]
         );
+        tracing::info!(
+            "front copy profile per frame (VICTORY_SUBMIT_PROFILE=1): front_copy {front_copy:.1} ms wall | watch_locks {watch_lock_ms:.2} ms (journal {watch_journal_ms:.2}, guards {watch_guards_ms:.2}, asking {watch_asking_ms:.2}) | copy_mapped {copy_mapped_ms:.2} ms ({copy_mapped_mb:.2} MB)"
+        );
+        if let Some((working, private, free, commit, _, _)) = ram {
+            tracing::info!(
+                "memory profile (VICTORY_SUBMIT_PROFILE=1): working {} MB, private {} MB, free_phys {} MB, commit_headroom {} MB",
+                working >> 20,
+                private >> 20,
+                free >> 20,
+                commit >> 20,
+            );
+        }
+        crate::spread::line();
     }
-    crate::spread::line();
+    if let Some((start, lock)) = csv {
+        let elapsed_s = start.elapsed().as_secs_f64();
+        let (working_mb, private_mb, free_phys_mb, commit_free_mb) = ram
+            .map(|(w, p, f, c, _, _)| (w >> 20, p >> 20, f >> 20, c >> 20))
+            .unwrap_or((0, 0, 0, 0));
+        let (vram_budget_mb, vram_used_mb, shared_used_mb) = host()
+            .and_then(|h| h.video_memory())
+            .map(|[budget, used, _, shared]| (budget >> 20, used >> 20, shared >> 20))
+            .unwrap_or((0, 0, 0));
+        let pool_free_mb = crate::pool::texture_room() >> 20;
+        let (mirrors_evicted_count, mirrors_evicted_bytes) = crate::shadow::mirror_evict_stats();
+        let mirrors_evicted_mb = mirrors_evicted_bytes >> 20;
+        if let Ok(mut w) = lock.lock() {
+            let _ = std::io::Write::write_fmt(
+                &mut *w,
+                format_args!(
+                    "{elapsed_s:.1},{total:.1},{:.1},{:.1},{front_plan:.1},{front_copy:.1},{:.1},{:.1},{:.1},{working_mb},{private_mb},{free_phys_mb},{commit_free_mb},{vram_used_mb},{vram_budget_mb},{shared_used_mb},{pool_free_mb},{mirrors_evicted_count},{mirrors_evicted_mb}\n",
+                    ms[0], ms[2], ms[3], ms[9], ms[10]
+                ),
+            );
+            let _ = std::io::Write::flush(&mut *w);
+        }
+    }
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -5912,6 +5988,52 @@ impl Host {
         crate::watch::ask_once(ranges);
     }
 
+/// Whether `ask_once` is dispatched onto a reusable worker thread as soon as
+/// the submission lock is acquired, overlapping with card planning and flight
+/// checks (`VICTORY_ASK_FIRST=0`: synchronous `ask_once`, as before).
+fn ask_first() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ASK_FIRST") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_FIRST").is_none_or(|v| v != "0"))
+}
+
+/// Collects the per-copy span of refreshed ranges across `runs` for
+/// `watch::ask_once`.
+fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+    let mut last: Option<(usize, usize, usize)> = None;
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, address, len) = step
+                && shadow.asked_ahead()
+            {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let from = *address;
+                let to = *address + *len;
+                if let Some((k, l_from, l_to)) = last.as_mut()
+                    && *k == key
+                {
+                    *l_from = (*l_from).min(from);
+                    *l_to = (*l_to).max(to);
+                } else {
+                    if let Some((k, l_from, l_to)) = last.replace((key, from, to)) {
+                        let span = spans.entry(k).or_insert((l_from, l_to));
+                        *span = (span.0.min(l_from), span.1.max(l_to));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((k, l_from, l_to)) = last {
+        let span = spans.entry(k).or_insert((l_from, l_to));
+        *span = (span.0.min(l_from), span.1.max(l_to));
+    }
+    spans.into_values().collect()
+}
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent, and what is
     /// to be done once they have run comes back with the submission lock
@@ -5931,6 +6053,16 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
+        // Etapa 20.1 (`VICTORY_ASK_FIRST`): dispatch `ask_once` onto its
+        // reusable worker thread as soon as the submission lock is acquired,
+        // overlapping it with card planning, flight checks, and sweep.
+        let mut ask_first_pending = if crate::watch::once() && Self::ask_first() {
+            let ranges: std::sync::Arc<[(usize, usize)]> = Self::collect_ask_ranges(runs).into();
+            let pending = crate::watch::ask_once_begin(std::sync::Arc::clone(&ranges));
+            Some((ranges, pending))
+        } else {
+            None
+        };
         #[cfg(feature = "diagnostics")]
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
@@ -5944,8 +6076,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
+        let mut waited_flights = false;
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
+            waited_flights = true;
         } else if own.is_none()
             && let Some(why) = late_blocked(runs)
         {
@@ -5958,6 +6092,7 @@ impl Host {
             } else {
                 self.settle(&mut submitted, why);
             }
+            waited_flights = true;
         }
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
@@ -5997,6 +6132,7 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
+            waited_flights = true;
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -6043,39 +6179,25 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-            let mut last: Option<(usize, usize, usize)> = None;
-            for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && shadow.asked_ahead()
-                    {
-                        let key = std::sync::Arc::as_ptr(shadow) as usize;
-                        let from = *address;
-                        let to = *address + *len;
-                        if let Some((k, l_from, l_to)) = last.as_mut()
-                            && *k == key
-                        {
-                            *l_from = (*l_from).min(from);
-                            *l_to = (*l_to).max(to);
-                        } else {
-                            if let Some((k, l_from, l_to)) = last.replace((key, from, to)) {
-                                let span = spans.entry(k).or_insert((l_from, l_to));
-                                *span = (span.0.min(l_from), span.1.max(l_to));
-                            }
-                        }
-                    }
+            let ranges: std::sync::Arc<[(usize, usize)]> = if let Some((ranges, pending)) = ask_first_pending.take() {
+                #[cfg(feature = "diagnostics")]
+                SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
+                stage.next("submit: asking the write watch");
+                pending.wait();
+                if waited_flights {
+                    // Flights landed while `ask_once` ran in the background:
+                    // copy-back may have written title memory, so ask again.
+                    crate::watch::ask_once(&ranges);
                 }
-            }
-            if let Some((k, l_from, l_to)) = last {
-                let span = spans.entry(k).or_insert((l_from, l_to));
-                *span = (span.0.min(l_from), span.1.max(l_to));
-            }
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
-            #[cfg(feature = "diagnostics")]
-            SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
-            stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&ranges);
+                ranges
+            } else {
+                let ranges = Self::collect_ask_ranges(runs);
+                #[cfg(feature = "diagnostics")]
+                SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
+                stage.next("submit: asking the write watch");
+                crate::watch::ask_once(&ranges);
+                ranges.into()
+            };
             prof_mark(0);
             #[cfg(feature = "diagnostics")]
             split.part(0);
@@ -7249,7 +7371,7 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the card
             // holds of that one is done with before the first upload into this one.
-            if crate::pool::on() && *first_upload {
+            if copy.pooled && *first_upload {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -8159,10 +8281,11 @@ fn split_line(frames: f64) {
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
+    let memo_answered = crate::shadow::range_memo_answered() as f64 / frames;
     tracing::info!(
         "preparing per frame, the submitting thread: {:.1} ms asking the write watch ({:.1} of them finding what to ask), {:.1} putting the title's bytes under flights' \
          writes, {:.1} in the lists' steps (refreshes {:.1} in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on \
-         several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the \
+         several threads, {:.1} one at a time in {:.0} before shader writes; range memo {:.0}; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the \
          card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the submission lock, {:.1} \
          planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is swept; at the end {:.1} waiting \
          for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY)",
@@ -8177,6 +8300,7 @@ fn split_line(frames: f64) {
         f[3],
         ms[9],
         ms[10] * 1e6,
+        memo_answered,
         ms[7],
         ms[3],
         ms[4],
@@ -9246,11 +9370,17 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     impl Drop for ProfGuard {
         fn drop(&mut self) {
             if let Some(t) = self.0 {
-                FRONT_PROF[2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let elapsed = t.elapsed();
+                FRONT_PROF[2].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+                FRONT_COPY_PROF[3].fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
             }
         }
     }
-    let _prof = ProfGuard(submit_profile_on().then(std::time::Instant::now));
+    let prof_on = submit_profile_on();
+    if prof_on {
+        FRONT_COPY_PROF[4].fetch_add(len as u64, Ordering::Relaxed);
+    }
+    let _prof = ProfGuard(prof_on.then(std::time::Instant::now));
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
     // the destination's region: in the title's big blocks that is

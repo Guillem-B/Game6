@@ -38,7 +38,6 @@ if ($Tuned) {
         VICTORY_RESIDENCY           = '1'
         VICTORY_KEEP_FREED          = '0'
         VICTORY_DSTORAGE_STAGING_MB = '128'
-        VICTORY_CARD_BUFFERS_MIN_MB = '1'
         VICTORY_CARD_BUFFERS_MIN_KB = '256'
         VICTORY_D3D12_DRED          = '0'
         VICTORY_PORT_DESCRIPTORS    = '1'
@@ -68,7 +67,7 @@ $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are stays.)
-$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR'
+$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_METRICS_CSV'
 $inherited = @(Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths })
 foreach ($entry in $inherited) { Remove-Item "Env:$($entry.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }

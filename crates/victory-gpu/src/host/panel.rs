@@ -21,6 +21,19 @@ use super::{Host, HostList, transition};
 /// How often the overlay redraws its buffer.
 const EVERY: Duration = Duration::from_millis(250);
 
+/// Returns whether `VICTORY_PANEL_CORNER` selects the top-right corner.
+fn is_top_right() -> bool {
+    static TOP_RIGHT: OnceLock<bool> = OnceLock::new();
+    *TOP_RIGHT.get_or_init(|| {
+        std::env::var("VICTORY_PANEL_CORNER")
+            .map(|v| {
+                let v = v.trim();
+                v.eq_ignore_ascii_case("top-right") || v.eq_ignore_ascii_case("tr")
+            })
+            .unwrap_or(false)
+    })
+}
+
 /// Base 5x7 glyph bitmap size.
 const GLYPH: (u32, u32) = (5, 7);
 
@@ -923,7 +936,12 @@ impl Panel {
                 bottom: h.min(height),
                 back: 1,
             };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
+            let dst_x = if is_top_right() {
+                width.saturating_sub(part.right)
+            } else {
+                0
+            };
+            list.CopyTextureRegion(&to, dst_x, 0, 0, &from, Some(&part));
         }
         self.cost += began.elapsed();
     }

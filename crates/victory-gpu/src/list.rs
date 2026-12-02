@@ -1040,6 +1040,9 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        if dst.kind != FOOTPRINT {
+            crate::resource::want_level(dst.resource, dst.footprint.offset as u32);
+        }
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
@@ -1077,6 +1080,13 @@ extern "system" fn copy_texture_region(
         if unlike(dst.resource, src.resource) {
             return;
         }
+        let Some(host_dst_sub) = (if dst.kind == FOOTPRINT {
+            Some(0)
+        } else {
+            crate::resource::host_subresource(dst.resource, dst.footprint.offset as u32)
+        }) else {
+            return;
+        };
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
@@ -1113,7 +1123,13 @@ extern "system" fn copy_texture_region(
             }
             _upload = buffer;
         } else {
+            crate::resource::want_level(src.resource, src.footprint.offset as u32);
             let Some(texture) = crate::resource::host_resource(src.resource) else {
+                return;
+            };
+            let Some(host_src_sub) =
+                crate::resource::host_subresource(src.resource, src.footprint.offset as u32)
+            else {
                 return;
             };
             // The same subresource of one host texture on both sides (two
@@ -1123,7 +1139,7 @@ extern "system" fn copy_texture_region(
             same = texture.as_raw() == to.as_raw()
                 && src.kind != FOOTPRINT
                 && dst.kind != FOOTPRINT
-                && src.footprint.offset as u32 == dst.footprint.offset as u32;
+                && host_src_sub == host_dst_sub;
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1132,6 +1148,7 @@ extern "system" fn copy_texture_region(
                 ensure_state(list, src.resource, COPY_SOURCE);
             }
             from.resource = texture.as_raw().cast_const().cast();
+            from.footprint.offset = u64::from(host_src_sub);
         }
         // A depth texture shaders also write: what they wrote, first (the
         // source above too).
@@ -1173,7 +1190,7 @@ extern "system" fn copy_texture_region(
         // of this list (`crate::tiles`): the title's bake copies each level
         // of its result into a block-compressed texture of that kind, and
         // a copy into a level without memory is dropped.
-        crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
+        crate::texture::card_writes(list, dst.resource, to, Some(host_dst_sub));
         crate::texture::host_written(dst.resource);
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1182,6 +1199,9 @@ extern "system" fn copy_texture_region(
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
+        if to_location.kind != FOOTPRINT {
+            to_location.footprint.offset = u64::from(host_dst_sub);
+        }
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
@@ -1255,7 +1275,10 @@ fn read_back(
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
+    crate::resource::want_level(src.resource, src.footprint.offset as u32);
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let host_src_sub = crate::resource::host_subresource(src.resource, src.footprint.offset as u32)
+        .ok_or("subresource not on host")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1266,6 +1289,7 @@ fn read_back(
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
+    from.footprint.offset = u64::from(host_src_sub);
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
@@ -1312,9 +1336,19 @@ extern "system" fn resolve(
 ) {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
+        && !unlike(dst, src)
+        && {
+            crate::resource::want_level(dst, dst_sub);
+            crate::resource::want_level(src, src_sub);
+            true
+        }
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
+        )
+        && let (Some(dst_sub), Some(src_sub)) = (
+            crate::resource::host_subresource(dst, dst_sub),
+            crate::resource::host_subresource(src, src_sub),
         )
     {
         use windows::Win32::Foundation::RECT;
@@ -1514,22 +1548,56 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _ = (this, x, y, z, flags);
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+/// `BeginQuery(heap, type, index)`: records a real GPU occlusion query when
+/// `VICTORY_OCCLUSION_QUERIES=1` is enabled; otherwise a no-op (synthetic
+/// results are written on resolve).
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(windows)]
+    if (kind == 0 || kind == 1)
+        && let Some((host_heap, count)) = crate::query::host_heap(heap)
+        && index < count
+        && let Some(list) = host_list(this)
+    {
+        use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE;
+        // SAFETY: live command list and query heap; index is within bounds.
+        unsafe { list.list.BeginQuery(&host_heap, D3D12_QUERY_TYPE(kind as i32), index) };
+        list.keep(&host_heap);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index);
+}
+
+/// `EndQuery(heap, type, index)`: closes a real GPU occlusion query when
+/// `VICTORY_OCCLUSION_QUERIES=1` is enabled; otherwise a no-op.
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(windows)]
+    if (kind == 0 || kind == 1)
+        && let Some((host_heap, count)) = crate::query::host_heap(heap)
+        && index < count
+        && let Some(list) = host_list(this)
+    {
+        use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE;
+        // SAFETY: live command list and query heap; index is within bounds.
+        unsafe { list.list.EndQuery(&host_heap, D3D12_QUERY_TYPE(kind as i32), index) };
+        list.keep(&host_heap);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, kind, index);
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
-/// each query's result into the buffer once the list has run. Timestamps
-/// (type 2) are the GPU clock then; occlusion counts (0) say a million
-/// samples passed and binary occlusion (1) visible, so nothing is culled
-/// by a query.
-/// shortcut: no query runs on the host GPU; results are plausible values,
-/// not measured ones (time spans come out as the submission's length).
+/// each query's result into the buffer once the list has run. When
+/// `VICTORY_OCCLUSION_QUERIES=1` is enabled, occlusion (0) and binary
+/// occlusion (1) queries resolve on the host GPU into a readback buffer and
+/// copy the real 64-bit results into `buffer` once the submission completes.
+/// Otherwise, timestamps (type 2) are the GPU clock then; occlusion counts (0)
+/// say a million samples passed and binary occlusion (1) visible, so nothing
+/// is culled by a query.
 extern "system" fn resolve_queries(
     this: This,
-    _heap: This,
+    heap: This,
     kind: u32,
-    _first: u32,
+    first: u32,
     count: u32,
     buffer: This,
     offset: u64,
@@ -1541,6 +1609,41 @@ extern "system" fn resolve_queries(
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
+    #[cfg(windows)]
+    if (kind == OCCLUSION || kind == BINARY)
+        && count > 0
+        && let Some((host_heap, heap_count)) = crate::query::host_heap(heap)
+        && first.checked_add(count).is_some_and(|e| e <= heap_count)
+        && let Some(end) = offset.checked_add(u64::from(count) * 8)
+        && end <= size
+        && let Some(list) = host_list(this)
+        && let Some(host) = crate::host::host()
+        && let Some((readback, mapped)) = host.shared_buffer(u64::from(count) * 8)
+    {
+        use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE;
+        // SAFETY: live command list, query heap, and readback buffer sized for `count * 8`.
+        unsafe {
+            list.list.ResolveQueryData(
+                &host_heap,
+                D3D12_QUERY_TYPE(kind as i32),
+                first,
+                count,
+                &readback,
+                0,
+            );
+        }
+        list.keep(&host_heap);
+        list.keep(&readback);
+        for i in 0..u64::from(count) {
+            // SAFETY: inside `data` and `mapped`, checked above.
+            let dst = unsafe { data.add((offset + i * 8) as usize) } as u64;
+            let src = unsafe { mapped.add((i * 8) as usize) } as usize;
+            defer_write(this, dst, Written::QueryResult(src), 8);
+        }
+        return;
+    }
+    #[cfg(not(windows))]
+    let _ = (heap, first);
     let (what, bytes) = match kind {
         OCCLUSION => (Written::Value(1 << 20), 8),
         BINARY => (Written::Value(1), 8),
@@ -1722,6 +1825,7 @@ mod state {
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
+    pub(super) extern "system" fn sample_mask(_this: This, _mask: u64) {}
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
@@ -1836,8 +1940,8 @@ mod state {
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
-    /// shortcut: dispatches whose group count is in GPU memory (indirect)
-    /// are dropped; make them ExecuteIndirect when the title uses them.
+    /// When `indirect` is non-zero, the group counts live in GPU memory at
+    /// that title address (12 bytes) and `x` may be zero.
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
@@ -1847,8 +1951,20 @@ mod state {
     ) {
         super::count_draw();
         if indirect != 0 {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+            let mut ran = false;
+            with_state(this, |list, s| {
+                ran = s.dispatch_mesh_indirect(list, indirect);
+            });
+            if !ran {
+                super::INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        indirect = format_args!("{indirect:#x}"),
+                        "indirect mesh dispatch dropped"
+                    )
+                });
+            }
             return;
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
@@ -1890,6 +2006,7 @@ mod state {
     pub(super) use super::ignored_state as scissors;
     pub(super) use super::ignored_state as stencil_ref;
     pub(super) use super::ignored_state as depth_bounds;
+    pub(super) use super::ignored_state as sample_mask;
     pub(super) use super::ignored_state as targets;
     pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
@@ -2348,8 +2465,8 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, begin_query as *const ()),            // 0xe0 BeginQuery
+    (29, end_query as *const ()),              // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
@@ -2373,12 +2490,10 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470:
+/// `OMSetSampleMaskX(u64)`, 2x2 quad sample coverage mask.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, state::sample_mask as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

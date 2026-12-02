@@ -20,12 +20,26 @@
 - `draw.rs` + `shadow.rs`: `prepare_with` cacheia `vertex_shadows`/`index_shadow`, `p.slots`, `shadow::buffers_changed()` e `list.epoch()` para pular `find_any`/`IASetVertexBuffers`/`IASetIndexBuffer` quando limpo.
 - `cargo check --locked --release -p victory`: OK (10.12s).
 
-## Etapa 17 (cache/dirty-skip em dois níveis em `State::bind`)
-- `descriptor.rs`: adicionado `VIEWS_EPOCH: AtomicU64` + `views_epoch()` incrementado em `record`, `copy_simple` e `forget`.
-- `draw.rs`: deduplicação e gerações (`tables_gen`, `consts_gen`) em `State` (`set_table`/`set_view`/`set_constants`), invalidação em `reset`/`tables_done`/`replay`/`external_compute`/`set_pipeline`/`set_heaps`, fast-path Nível 1 e Nível 2 em `State::bind`, e contadores `bind_skip_hits`/`tables_skip_hits` em `indirect profile per frame`.
-- `cargo check --locked --release -p victory`: OK.
+## Etapa 17 (cache/dirty-skip em dois níveis em `State::bind`) — NÃO ATIVA NA ÁRVORE ATUAL
+- **Estado no `git log`:** perda acidental — nenhum commit no repositório (incluindo `--all` e objetos inalcançáveis via `git fsck`) introduziu ou reverteu `VIEWS_EPOCH` em `descriptor.rs` ou `tables_gen`/`consts_gen`/`bind_skip_hits` em `draw.rs`. Apenas este arquivo (`CONTEXTO-AGY.md`) em `988b0aee` (*"Sync local state"*) cita a Etapa 17; `descriptor.rs` não foi modificado em `988b0aee`, e o `git reflog` registra 6 `reset` consecutivos para `988b0aee`.
 
 ## Etapa 18A (`host.rs` + `resource.rs` + leitura `ListViews`)
 - `host.rs`: `Batch::fill` despacha para `wide_each` com `wide_fills() && (fills.len() >= 96 || total_bytes >= 64 * 1024)`; `Batch::flush_all` usa `wide_refresh() && (refreshes.len() >= 4 || total_bytes >= 64 * 1024)` (em `beside` e no dispatch paralelo).
 - `resource.rs`: `PLACED_TEXTURES` trocado para `RwLock<HashMap<(u64, [u32; 14]), usize, BuildHasherDefault<AddressHash>>>`; `texture_at` usa `.read()` no fast-path e `.write()` (com double-check) só no miss/inserção.
 - `cargo check --locked --release -p victory`: OK (10.08s).
+
+## Etapa 18B.1 (`mimalloc` global allocator)
+- `apps/victory/Cargo.toml`: `mimalloc` (`0.1.52`, via `victory-hle/mimalloc`) ativo por padrão (`default = ["mimalloc"]`).
+- `crates/victory-gpu/src/copystat.rs`: sob `diagnostics`, o alocador global `Counting` (`HEAP`) envolve `mimalloc::MiMalloc` (`UNDERLYING`) quando a feature `mimalloc` está ativa.
+
+## Etapa 19.1 (`VICTORY_SEND_BAR` + `VICTORY_FIDELITYFX_DIR`)
+- `crates/victory-gpu/src/host/send.rs`: `VICTORY_SEND_BAR` desligado por padrão (só ativa com `VICTORY_SEND_BAR=1`).
+- `scripts/play.ps1`: `VICTORY_FIDELITYFX_DIR` preservado na lista `$paths` para não ser limpo entre execuções.
+
+## Etapa 19.2 (`VICTORY_VMEM_ALIGN4` / `align4`)
+- `crates/victory-shader/src/emit/lower.rs`: `vmem_align4()` (ativo por padrão, desabilitável com `VICTORY_VMEM_ALIGN4=0`) aplica `align4` em loads/offsets escalares e vetoriais.
+- `crates/victory-gpu/src/shader_cache.rs`: `"VICTORY_VMEM_ALIGN4"` incluído na chave do cache de shaders.
+
+## Etapa 19.3 (parcial: `Layout::configure_render_xor`)
+- `crates/victory-formats/src/texture.rs`: `Layout::configure_render_xor(&mut self, config: RenderPipeConfig)` implementado.
+- `crates/victory-gpu/src/resource.rs`: conectado via `plane.layout.configure_render_xor(pipe_config)`.

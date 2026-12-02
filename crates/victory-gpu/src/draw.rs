@@ -463,6 +463,12 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Negative cache of title descriptor handles that resolved to no view in
+    /// this list: `handle → (host_ptr, host_generation, slot_words)`.
+    non_view_slots: std::collections::HashMap<u64, (usize, u64, [u32; 3]), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Non-UAV `table_entry` calls already mirrored and made readable for the
+    /// current heap generation, slot words, list epoch, stores, and depth state.
+    ready_table_entries: std::collections::HashMap<(u64, std::mem::Discriminant<ResourceType>), ReadyTableEntry, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -511,6 +517,8 @@ impl State {
         }
         self.dynamic_slab = (0, 0, 0);
         self.fresh_tables.clear();
+        self.non_view_slots.clear();
+        self.ready_table_entries.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1123,6 +1131,9 @@ impl State {
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
     }
+}
+
+impl State {
 
     /// A host compute library bound its own pipeline, root signature and heaps.
     pub(crate) fn external_compute(&mut self) {
@@ -1687,9 +1698,17 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let prof_on = crate::host::submit_profile_on();
+        if prof_on {
+            BIND_PROF[4].fetch_add(1, Ordering::Relaxed);
+        }
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
+        let t0 = prof_on.then(std::time::Instant::now);
         self.early_textures(list, p, compute);
+        if let Some(t) = t0 {
+            BIND_PROF[0].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -1782,7 +1801,11 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            let t1 = prof_on.then(std::time::Instant::now);
             let made = self.tables(list, &t.tables, compute);
+            if let Some(t) = t1 {
+                BIND_PROF[1].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -1805,7 +1828,12 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
+                let t2 = prof_on.then(std::time::Instant::now);
+                let ready = self.memory_ready(list, t, compute, use_);
+                if let Some(t) = t2 {
+                    BIND_PROF[2].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+                let Some(ready) = ready else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -2233,7 +2261,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
+        let t3 = crate::host::submit_profile_on().then(std::time::Instant::now);
         self.heap_textures(list, heap, host);
+        if let Some(t) = t3 {
+            BIND_PROF[3].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2319,7 +2351,11 @@ impl State {
         let began = std::time::Instant::now();
         PASS_BUDGET.set(Some((budget.0, budget.1, bake)));
         crate::texture::BAKING.set(bake && bake_exact());
+        let t3 = crate::host::submit_profile_on().then(std::time::Instant::now);
         self.heap_textures(list, heap, host);
+        if let Some(t) = t3 {
+            BIND_PROF[3].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         crate::texture::BAKING.set(false);
         PASS_BUDGET.set(None);
         if bake {
@@ -2723,23 +2759,30 @@ impl State {
                 served = false;
                 break;
             }
+            // Pin the descriptor record (key + view) once before uploading so a
+            // concurrent title write to the slot cannot mismatch the upload and
+            // its deferred flip.
+            let handle = heap.handle(index);
+            let pinned = handle.and_then(crate::descriptor::host::descriptor_view);
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
             let shows_other = !baking
                 && crate::resource::held_only()
-                && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle));
+                && pinned.as_ref().is_some_and(|(key, view)| host.texture_slot_shows_other_key(index, *key, view));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
             let late = !shows_other
                 && !baking
                 && crate::descriptor::host::show_after()
-                && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
-            let view = heap.handle(index).and_then(|handle| {
-                if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
-            });
+                && pinned.as_ref().is_some_and(|&(key, _)| !host.texture_slot_made_from_key(index, key));
+            let view = if shows_other || late {
+                pinned.as_ref().map(|(_, view)| view.clone())
+            } else {
+                handle.and_then(|handle| host.mirror(index, handle, true))
+            };
             let at_once = || {
-                if late && let Some(handle) = heap.handle(index) {
+                if late && let Some(handle) = handle {
                     host.mirror_only(index, handle, true);
                 }
             };
@@ -2772,13 +2815,13 @@ impl State {
             let same = !tabled && crate::texture::unchanged(resource, first);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
-                if shows_other && let Some(handle) = heap.handle(index) {
+                if shows_other && let Some(handle) = handle {
                     host.mirror_only(index, handle, true);
                 }
                 // Its bytes are in, or on the way there in a list before.
                 if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
-                    if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_after(list, index, handle);
+                    if let (Some(handle), Some((key, view))) = (handle, pinned) {
+                        host.texture_slot_show_after(list, index, handle, key, view);
                     }
                 } else {
                     at_once();
@@ -2804,8 +2847,8 @@ impl State {
             if let Some(ahead) = &ahead {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
-                if let Some(handle) = heap.handle(index) {
-                    host.texture_slot_show_ahead(job, index, handle);
+                if let (Some(handle), Some((key, view))) = (handle, pinned.clone()) {
+                    host.texture_slot_show_ahead(job, index, handle, key, view);
                 }
                 if let Taken::New(job) = ahead {
                     crate::texture::ahead::send(job);
@@ -2835,11 +2878,10 @@ impl State {
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
-                host.texture_slot_flip(list, index, handle);
-            }
-            if late && let Some(handle) = heap.handle(index) {
-                host.texture_slot_show_after(list, index, handle);
+            if shows_other && let (Some(handle), Some((key, view))) = (handle, pinned.as_ref()) {
+                host.texture_slot_flip(list, index, handle, *key, view.clone());
+            } else if late && let (Some(handle), Some((key, view))) = (handle, pinned) {
+                host.texture_slot_show_after(list, index, handle, key, view);
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
@@ -3591,6 +3633,15 @@ impl State {
         }
     }
 
+    /// Runs an indirect mesh dispatch whose `D3D12_DISPATCH_MESH_ARGUMENTS`
+    /// record (3 u32 group counts, 12 bytes) lives at title address
+    /// `indirect`.
+    pub(crate) fn dispatch_mesh_indirect(&mut self, list: &HostList, indirect: u64) -> bool {
+        const MESH: u32 = 10;
+        const STRIDE: u32 = 12;
+        self.execute_indirect(list, (MESH, STRIDE, 1), indirect, None)
+    }
+
     /// The walls trace (`crate::host::walls_trace`): one log line per
     /// frame with the draws of its main pass (four or more colour targets)
     /// by scissor rectangle, and how often each of the title's culling
@@ -3667,8 +3718,8 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -3678,14 +3729,68 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
-            // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_tabled(index, true);
-            } else {
-                host.slot_tabled(index);
+        // SAFETY: a descriptor slot in title memory.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let host_ptr = std::ptr::from_ref(host) as usize;
+        let host_gen = host.generation();
+        if self.non_view_slots.get(&handle) == Some(&(host_ptr, host_gen, words)) {
+            return;
+        }
+        let kind_tag = std::mem::discriminant(&u.kind);
+        let tested = TESTED_DEPTH.get();
+        let epoch = list.epoch();
+        let stores = STORES.get();
+        let frame = crate::frame::current();
+        let once = ready_once() && u.kind != ResourceType::Uav;
+        if once
+            && let Some(cached) = self.ready_table_entries.get(&(handle, kind_tag))
+            && cached.host == host_ptr
+            && cached.host_gen == host_gen
+            && cached.words == words
+            && cached.epoch == epoch
+            && cached.stores == stores
+            && cached.tested_depth == tested.0
+            && cached.frame == frame
+        {
+            if cached.depth {
+                TESTED_DEPTH.set((tested.0, true));
             }
+            return;
+        }
+        let Some(view) = host.mirror(index, handle, true) else {
+            if self.non_view_slots.len() >= 4096 {
+                self.non_view_slots.clear();
+            }
+            self.non_view_slots.insert(handle, (host_ptr, host.generation(), words));
+            return;
+        };
+        TESTED_DEPTH.set((tested.0, false));
+        readable(list, u.kind, &view);
+        let depth = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((tested.0, tested.1 || depth));
+        // Up to date by this draw: not the texture pass's to make.
+        if crate::descriptor::host::is_texture_view(&view) {
+            host.texture_slot_tabled(index, true);
+        } else {
+            host.slot_tabled(index);
+        }
+        if once {
+            if self.ready_table_entries.len() >= 8192 {
+                self.ready_table_entries.clear();
+            }
+            self.ready_table_entries.insert(
+                (handle, kind_tag),
+                ReadyTableEntry {
+                    host: host_ptr,
+                    host_gen: host.generation(),
+                    words,
+                    epoch: list.epoch(),
+                    stores,
+                    tested_depth: tested.0,
+                    frame,
+                    depth,
+                },
+            );
         }
     }
 
@@ -3803,10 +3908,22 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                let host_ptr = std::ptr::from_ref(host) as usize;
+                let host_gen = host.generation();
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    // SAFETY: a descriptor slot in title memory.
+                    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                    if self.non_view_slots.get(&handle) == Some(&(host_ptr, host_gen, words)) {
+                        continue;
+                    }
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
+                    } else {
+                        if self.non_view_slots.len() >= 4096 {
+                            self.non_view_slots.clear();
+                        }
+                        self.non_view_slots.insert(handle, (host_ptr, host_gen, words));
                     }
                 }
                 for &k in selected.iter() {
@@ -4190,6 +4307,11 @@ impl State {
 static INDIRECT_PROF: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Per-second breakdown of `State::bind` (`VICTORY_SUBMIT_PROFILE=1`).
+/// [0]=early_textures_us, [1]=tables_us, [2]=memory_ready_us, [3]=heap_textures_us, [4]=calls.
+static BIND_PROF: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 pub(crate) fn indirect_profile_line(frames: f64) {
     if !crate::host::submit_profile_on() {
         return;
@@ -4203,6 +4325,23 @@ pub(crate) fn indirect_profile_line(frames: f64) {
             "indirect profile per frame (VICTORY_SUBMIT_PROFILE=1): batch_hits {batch_hits:.0}, clamp_hits {clamp_hits:.0}, bind_us {bind_us:.0} ({:.2} ms), d3d_us {d3d_us:.0} ({:.2} ms)",
             bind_us / 1000.0,
             d3d_us / 1000.0,
+        );
+    }
+    let early_us = BIND_PROF[0].swap(0, std::sync::atomic::Ordering::Relaxed);
+    let tables_us = BIND_PROF[1].swap(0, std::sync::atomic::Ordering::Relaxed);
+    let memory_us = BIND_PROF[2].swap(0, std::sync::atomic::Ordering::Relaxed);
+    let heap_tex_us = BIND_PROF[3].swap(0, std::sync::atomic::Ordering::Relaxed);
+    let calls = BIND_PROF[4].swap(0, std::sync::atomic::Ordering::Relaxed);
+    if calls > 0 {
+        let calls_f = calls as f64;
+        tracing::info!(
+            "bind profile per frame (VICTORY_SUBMIT_PROFILE=1): early_textures {:.2} ms, tables {:.2} ms, memory_ready {:.2} ms, heap_textures {:.2} ms, calls/frame {:.0}, us/call {:.1}",
+            early_us as f64 / frames / 1000.0,
+            tables_us as f64 / frames / 1000.0,
+            memory_us as f64 / frames / 1000.0,
+            heap_tex_us as f64 / frames / 1000.0,
+            calls_f / frames,
+            (early_us + tables_us + memory_us + heap_tex_us) as f64 / calls_f,
         );
     }
 }
@@ -4726,6 +4865,18 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     fn deref_mut(&mut self) -> &mut [T] {
         if self.many.is_empty() { &mut self.few[..self.len] } else { &mut self.many }
     }
+}
+
+/// Cached non-UAV `table_entry` state in a list ([`State::table_entry`]).
+struct ReadyTableEntry {
+    host: usize,
+    host_gen: u64,
+    words: [u32; 3],
+    epoch: u64,
+    stores: bool,
+    tested_depth: usize,
+    frame: u64,
+    depth: bool,
 }
 
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
