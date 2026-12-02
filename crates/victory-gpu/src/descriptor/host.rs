@@ -2106,6 +2106,14 @@ impl HostHeap {
         self.generation.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Per-slot quick key for title slot `index` (0 if not made or invalidated).
+    #[inline]
+    pub(crate) fn quick_word(&self, index: u32) -> u64 {
+        self.quick
+            .get(index as usize)
+            .map_or(0, |k| k.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     #[inline]
     fn bump_generation(&self) {
         self.generation.fetch_add(1, std::sync::atomic::Ordering::Release);

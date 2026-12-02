@@ -3732,7 +3732,8 @@ impl State {
         // SAFETY: a descriptor slot in title memory.
         let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         let host_ptr = std::ptr::from_ref(host) as usize;
-        let host_gen = host.generation();
+        let slot_cache = table_slot_cache();
+        let host_gen = if slot_cache { 0 } else { host.generation() };
         if self.non_view_slots.get(&handle) == Some(&(host_ptr, host_gen, words)) {
             return;
         }
@@ -3742,10 +3743,11 @@ impl State {
         let stores = STORES.get();
         let frame = crate::frame::current();
         let once = ready_once() && u.kind != ResourceType::Uav;
+        let quick = if slot_cache { host.quick_word(index) } else { 0 };
         if once
             && let Some(cached) = self.ready_table_entries.get(&(handle, kind_tag))
             && cached.host == host_ptr
-            && cached.host_gen == host_gen
+            && (if slot_cache { quick != 0 && cached.quick == quick } else { cached.host_gen == host_gen })
             && cached.words == words
             && cached.epoch == epoch
             && cached.stores == stores
@@ -3761,7 +3763,7 @@ impl State {
             if self.non_view_slots.len() >= 4096 {
                 self.non_view_slots.clear();
             }
-            self.non_view_slots.insert(handle, (host_ptr, host.generation(), words));
+            self.non_view_slots.insert(handle, (host_ptr, if slot_cache { 0 } else { host.generation() }, words));
             return;
         };
         TESTED_DEPTH.set((tested.0, false));
@@ -3775,22 +3777,26 @@ impl State {
             host.slot_tabled(index);
         }
         if once {
-            if self.ready_table_entries.len() >= 8192 {
-                self.ready_table_entries.clear();
+            let quick = if slot_cache { host.quick_word(index) } else { 0 };
+            if !slot_cache || quick != 0 {
+                if self.ready_table_entries.len() >= 8192 {
+                    self.ready_table_entries.clear();
+                }
+                self.ready_table_entries.insert(
+                    (handle, kind_tag),
+                    ReadyTableEntry {
+                        host: host_ptr,
+                        host_gen: if slot_cache { 0 } else { host.generation() },
+                        quick,
+                        words,
+                        epoch: list.epoch(),
+                        stores,
+                        tested_depth: tested.0,
+                        frame,
+                        depth,
+                    },
+                );
             }
-            self.ready_table_entries.insert(
-                (handle, kind_tag),
-                ReadyTableEntry {
-                    host: host_ptr,
-                    host_gen: host.generation(),
-                    words,
-                    epoch: list.epoch(),
-                    stores,
-                    tested_depth: tested.0,
-                    frame,
-                    depth,
-                },
-            );
         }
     }
 
@@ -3909,7 +3915,7 @@ impl State {
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
                 let host_ptr = std::ptr::from_ref(host) as usize;
-                let host_gen = host.generation();
+                let host_gen = if table_slot_cache() { 0 } else { host.generation() };
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     // SAFETY: a descriptor slot in title memory.
@@ -4871,12 +4877,21 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 struct ReadyTableEntry {
     host: usize,
     host_gen: u64,
+    quick: u64,
     words: [u32; 3],
     epoch: u64,
     stores: bool,
     tested_depth: usize,
     frame: u64,
     depth: bool,
+}
+
+/// Whether `table_entry` and `non_view_slots` validate per-slot via `quick`
+/// instead of whole-heap `generation` (`VICTORY_TABLE_SLOT_CACHE=0`: whole-heap
+/// `generation` fallback for A/B).
+fn table_slot_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_SLOT_CACHE").is_none_or(|v| v != "0"))
 }
 
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
