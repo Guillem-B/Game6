@@ -23,6 +23,17 @@ const SLOW_MS: f64 = 1000.0;
 /// Retry rounds for pipelines whose worker exited early before marking them bad.
 const RETRY_ROUNDS: usize = 5;
 
+const DEFAULT_WARM_PROCESSES: usize = 8;
+const MIN_WARM_PROCESSES: usize = 1;
+const MAX_WARM_PROCESSES: usize = 16;
+
+fn warm_processes(cli_jobs: Option<usize>, env_val: Option<&str>) -> usize {
+    cli_jobs
+        .or_else(|| env_val.and_then(|v| v.trim().parse::<usize>().ok()))
+        .unwrap_or(DEFAULT_WARM_PROCESSES)
+        .clamp(MIN_WARM_PROCESSES, MAX_WARM_PROCESSES)
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -61,8 +72,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = warm_processes(jobs, std::env::var("VICTORY_WARM_PROCESSES").ok().as_deref());
+    tracing::info!(warm_processes = jobs, "starting shader cache warm");
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
         keys.len(),
@@ -405,5 +416,18 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("worker unavailable"));
+    }
+
+    #[test]
+    fn warm_processes_defaults_and_clamps() {
+        assert_eq!(warm_processes(None, None), 8);
+        assert_eq!(warm_processes(None, Some("4")), 4);
+        assert_eq!(warm_processes(None, Some(" 12 ")), 12);
+        assert_eq!(warm_processes(None, Some("invalid")), 8);
+        assert_eq!(warm_processes(None, Some("0")), 1);
+        assert_eq!(warm_processes(None, Some("32")), 16);
+        assert_eq!(warm_processes(Some(6), Some("10")), 6);
+        assert_eq!(warm_processes(Some(0), None), 1);
+        assert_eq!(warm_processes(Some(99), None), 16);
     }
 }

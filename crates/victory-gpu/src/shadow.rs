@@ -2258,13 +2258,28 @@ pub(crate) fn is_write_combined(start: u64, len: u64) -> bool {
     all.iter().any(|&(from, to)| from <= start && start + len <= to)
 }
 
+fn wc_no_back_enabled(
+    wc_no_back: Option<&std::ffi::OsStr>,
+    bvh_builder: Option<&std::ffi::OsStr>,
+) -> bool {
+    if bvh_builder.is_some_and(|v| v == "1") {
+        return false;
+    }
+    wc_no_back.is_some_and(|v| v == "1")
+}
+
 /// Whether what shaders write into copies in the card's memory of
 /// write-combined title memory stays on the card and is not compared,
 /// fetched and merged into title memory (`VICTORY_WC_NO_BACK=1`; off by
-/// default).
+/// default; automatically disabled when `VICTORY_BVH_BUILDER=1`).
 fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        wc_no_back_enabled(
+            std::env::var_os("VICTORY_WC_NO_BACK").as_deref(),
+            std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
+        )
+    })
 }
 
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
@@ -6679,6 +6694,18 @@ mod write_combined_tests {
             !is_write_combined(other as u64, 0x1000),
             "a whole free forgets its region"
         );
+    }
+
+    #[test]
+    fn wc_no_back_respects_bvh_builder_invariant() {
+        use std::ffi::OsStr;
+        use super::wc_no_back_enabled;
+        assert!(!wc_no_back_enabled(None, None));
+        assert!(wc_no_back_enabled(Some(OsStr::new("1")), None));
+        assert!(!wc_no_back_enabled(Some(OsStr::new("0")), None));
+        assert!(!wc_no_back_enabled(None, Some(OsStr::new("1"))));
+        assert!(!wc_no_back_enabled(Some(OsStr::new("1")), Some(OsStr::new("1"))));
+        assert!(wc_no_back_enabled(Some(OsStr::new("1")), Some(OsStr::new("0"))));
     }
 }
 

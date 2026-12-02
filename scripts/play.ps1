@@ -29,7 +29,6 @@ if ($Safe) {
 } else {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
-if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
 $skipIntroKeys = '8:Enter,10:Enter,12:Enter,14:Enter,16:Enter,18:Enter,20:Enter,22:Enter,24:Enter,26:Enter,28:Enter,30:Enter,32:Enter,34:Enter,36:Enter,38:Enter,40:Enter'
 if ($Tuned) {
@@ -67,6 +66,11 @@ if ($Tuned) {
         VICTORY_KEYS                = $skipIntroKeys
     }
     foreach ($k in $tunedSettings.Keys) { $settings[$k] = $tunedSettings[$k] }
+}
+if ($RayTracing) {
+    $settings.VICTORY_BVH_BUILDER = '1'
+    $settings.VICTORY_WC_NO_BACK = '0'
+    $settings.VICTORY_MEMORY_CARD_MB = '2048'
 }
 if ($SkipIntro) { $settings.VICTORY_KEYS = $skipIntroKeys }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
