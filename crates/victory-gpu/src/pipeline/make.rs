@@ -464,8 +464,10 @@ fn wait(p: &Pending, frame: u64) {
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
+        if spent.0 == u64::MAX || frame > spent.0 {
             *spent = (frame, Duration::ZERO);
+        } else if frame < spent.0 {
+            return;
         }
         let left = budget.saturating_sub(spent.1);
         if shared {

@@ -749,7 +749,7 @@ fn pbits(mode: u16) -> bool {
 fn bc7_precision(ctrl: u16) -> [u8; 4] {
     let (mode, rot) = (ctrl & 7, usize::from(ctrl >> 3 & 3));
     let mut p = BC7_BITS[usize::from(mode)];
-    if rot != 0 {
+    if (mode == 4 || mode == 5) && rot != 0 {
         p.swap(3, rot - 1);
     } else if pbits(mode) {
         p[0] += 1;

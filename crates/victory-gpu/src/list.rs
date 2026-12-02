@@ -824,6 +824,18 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .iter()
             .filter_map(|b| host_barrier(list, b))
             .collect();
+        for b in barriers {
+            if b.kind == 2
+                && !b.first.is_null()
+                && let Some(plane) = crate::resource::twin_plane_resource(b.first)
+            {
+                use windows::core::Interface;
+                host.push(Barrier {
+                    first: plane.as_raw().cast_const().cast(),
+                    ..*b
+                });
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
