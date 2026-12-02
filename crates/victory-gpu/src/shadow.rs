@@ -2258,40 +2258,39 @@ pub(crate) fn is_write_combined(start: u64, len: u64) -> bool {
     all.iter().any(|&(from, to)| from <= start && start + len <= to)
 }
 
-fn wc_no_back_enabled(
-    wc_no_back: Option<&std::ffi::OsStr>,
-    bvh_builder: Option<&std::ffi::OsStr>,
-) -> bool {
-    if bvh_builder.is_some_and(|v| v == "1") {
-        return false;
-    }
-    wc_no_back.is_some_and(|v| v == "1")
-}
-
 /// Whether what shaders write into copies in the card's memory of
 /// write-combined title memory stays on the card and is not compared,
 /// fetched and merged into title memory (`VICTORY_WC_NO_BACK=1`; off by
-/// default; automatically disabled when `VICTORY_BVH_BUILDER=1`).
+/// default).
 fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        wc_no_back_enabled(
-            std::env::var_os("VICTORY_WC_NO_BACK").as_deref(),
-            std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
-        )
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+}
+
+const BVH_WC_NO_BACK_MIN_BYTES: u64 = 1 << 20;
+
+fn wc_no_back_min_bytes(min_kb: Option<&str>, bvh_builder: Option<&std::ffi::OsStr>) -> u64 {
+    let parsed = min_kb
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .saturating_mul(1024);
+    if bvh_builder.is_some_and(|v| v == "1") {
+        parsed.max(BVH_WC_NO_BACK_MIN_BYTES)
+    } else {
+        parsed
+    }
 }
 
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
-/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all).
+/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all; floored at 1024 KiB
+/// when `VICTORY_BVH_BUILDER=1`).
 fn wc_no_back_min() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
-        std::env::var("VICTORY_WC_NO_BACK_MIN_KB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-            * 1024
+        wc_no_back_min_bytes(
+            std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().as_deref(),
+            std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
+        )
     })
 }
 
@@ -6697,15 +6696,31 @@ mod write_combined_tests {
     }
 
     #[test]
-    fn wc_no_back_respects_bvh_builder_invariant() {
+    fn wc_no_back_min_respects_bvh_builder_floor() {
         use std::ffi::OsStr;
-        use super::wc_no_back_enabled;
-        assert!(!wc_no_back_enabled(None, None));
-        assert!(wc_no_back_enabled(Some(OsStr::new("1")), None));
-        assert!(!wc_no_back_enabled(Some(OsStr::new("0")), None));
-        assert!(!wc_no_back_enabled(None, Some(OsStr::new("1"))));
-        assert!(!wc_no_back_enabled(Some(OsStr::new("1")), Some(OsStr::new("1"))));
-        assert!(wc_no_back_enabled(Some(OsStr::new("1")), Some(OsStr::new("0"))));
+        use super::{BVH_WC_NO_BACK_MIN_BYTES, wc_no_back_min_bytes};
+        assert_eq!(wc_no_back_min_bytes(None, None), 0);
+        assert_eq!(wc_no_back_min_bytes(Some("256"), None), 256 * 1024);
+        assert_eq!(
+            wc_no_back_min_bytes(None, Some(OsStr::new("1"))),
+            BVH_WC_NO_BACK_MIN_BYTES
+        );
+        assert_eq!(
+            wc_no_back_min_bytes(Some(""), Some(OsStr::new("1"))),
+            BVH_WC_NO_BACK_MIN_BYTES
+        );
+        assert_eq!(
+            wc_no_back_min_bytes(Some("256"), Some(OsStr::new("1"))),
+            BVH_WC_NO_BACK_MIN_BYTES
+        );
+        assert_eq!(
+            wc_no_back_min_bytes(Some("2048"), Some(OsStr::new("1"))),
+            2048 * 1024
+        );
+        assert_eq!(
+            wc_no_back_min_bytes(Some("256"), Some(OsStr::new("0"))),
+            256 * 1024
+        );
     }
 }
 

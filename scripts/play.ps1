@@ -69,8 +69,10 @@ if ($Tuned) {
 }
 if ($RayTracing) {
     $settings.VICTORY_BVH_BUILDER = '1'
-    $settings.VICTORY_WC_NO_BACK = '0'
     $settings.VICTORY_MEMORY_CARD_MB = '2048'
+    if (-not $settings.ContainsKey('VICTORY_WC_NO_BACK_MIN_KB')) {
+        $settings.VICTORY_WC_NO_BACK_MIN_KB = '1024'
+    }
 }
 if ($SkipIntro) { $settings.VICTORY_KEYS = $skipIntroKeys }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
