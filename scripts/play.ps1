@@ -46,6 +46,7 @@ if ($Tuned) {
         VICTORY_PORT_GUARD_PLAN     = '1'
         VICTORY_PORT_JOURNAL        = '1'
         VICTORY_ASK_FIRST           = '1'
+        VICTORY_POOL_BEST_FIT       = '1'
         VICTORY_DSTORAGE_WORKERS    = '4'
         VICTORY_PIPELINE_WORKERS    = '4'
         VICTORY_THIN_THREADS        = '6'
