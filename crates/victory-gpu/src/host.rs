@@ -6118,6 +6118,49 @@ fn ask_first() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_FIRST").is_none_or(|v| v != "0"))
 }
 
+/// Whether `collect_ask_ranges` coalesces adjacent ranges separated by at most
+/// 512 KiB (`VICTORY_ASK_NEAR`, enabled by default; `=0` disables).
+fn ask_near() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ASK_NEAR") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_NEAR").is_none_or(|v| v != "0"))
+}
+
+/// Whether trivial/present-only submissions that bind no pipelines or
+/// descriptor heaps skip the `heaps` sync/wait phase
+/// (`VICTORY_PRESENT_ALONE`, enabled by default; `=0` disables).
+fn present_alone() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PRESENT_ALONE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRESENT_ALONE").is_none_or(|v| v != "0"))
+}
+
+const ASK_NEAR_GAP: usize = 512 * 1024;
+
+fn coalesce_ask_ranges(mut ranges: Vec<(usize, usize)>, max_gap: usize) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|&(from, _)| from);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (from, to) in ranges {
+        if let Some(last) = merged.last_mut()
+            && from <= last.1.saturating_add(max_gap)
+        {
+            last.1 = last.1.max(to);
+        } else {
+            merged.push((from, to));
+        }
+    }
+    merged
+}
+
 /// Collects the per-copy span of refreshed ranges across `runs` for
 /// `watch::ask_once`.
 fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
@@ -6149,7 +6192,12 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
         let span = spans.entry(k).or_insert((l_from, l_to));
         *span = (span.0.min(l_from), span.1.max(l_to));
     }
-    spans.into_values().collect()
+    let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+    if Self::ask_near() {
+        Self::coalesce_ask_ranges(ranges, Self::ASK_NEAR_GAP)
+    } else {
+        ranges
+    }
 }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -6196,8 +6244,11 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
         stage.next("submit: waiting for flights it reads from");
         let mut waited_flights = false;
         if !late {
+            let had_flights = flying();
             self.settle(&mut submitted, WHY_SYNC);
-            waited_flights = true;
+            if had_flights {
+                waited_flights = true;
+            }
         } else if own.is_none()
             && let Some(why) = late_blocked(runs)
         {
@@ -6218,10 +6269,19 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
         // command lists that index those slots are submitted.
         // Renderer port #7 (from renderer patch #4): the round asked for when
         // the title submitted it, if that is known (`crate::port_journal`).
+        let needs_heaps = !Self::present_alone()
+            || runs.iter().any(|l| {
+                let d = l.deferred();
+                !d.bound.is_empty() || !d.kept.is_empty()
+            });
         let heaps_on = crate::port_journal::on();
-        let heaps_synced = match crate::port_journal::needed() {
-            0 => crate::descriptor::begin_sync_heaps(),
-            mark => crate::descriptor::begin_sync_heaps_after(mark),
+        let heaps_synced = if needs_heaps {
+            Some(match crate::port_journal::needed() {
+                0 => crate::descriptor::begin_sync_heaps(),
+                mark => crate::descriptor::begin_sync_heaps_after(mark),
+            })
+        } else {
+            None
         };
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
@@ -6302,7 +6362,7 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
                 SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
                 stage.next("submit: asking the write watch");
                 pending.wait();
-                if waited_flights {
+                if waited_flights && !ranges.is_empty() {
                     // Flights landed while `ask_once` ran in the background:
                     // copy-back may have written title memory, so ask again.
                     crate::watch::ask_once(&ranges);
@@ -6433,12 +6493,14 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
-        let heaps_began = std::time::Instant::now();
-        drop(heaps_synced);
-        crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
-        // The slots that waited for a texture's host copy, before the
-        // lists that may read them run.
-        crate::descriptor::make_waiting();
+        if let Some(heaps_synced) = heaps_synced {
+            let heaps_began = std::time::Instant::now();
+            drop(heaps_synced);
+            crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
+            // The slots that waited for a texture's host copy, before the
+            // lists that may read them run.
+            crate::descriptor::make_waiting();
+        }
         prof_mark(9);
         #[cfg(feature = "diagnostics")]
         split.part(15);

@@ -209,14 +209,14 @@ const COMMIT_VALVE_CADENCE_MS: u64 = 5_000;
 static LAST_COMMIT_VALVE_MS: AtomicU64 = AtomicU64::new(0);
 
 fn commit_valve_triggered(free_phys: u64, avail_commit: u64) -> bool {
-    free_phys < 4 * GIB || avail_commit < 2 * GIB
+    free_phys < 2 * GIB || avail_commit < 2 * GIB
 }
 
 fn commit_valve_due(now_ms: u64, last_ms: u64, cadence_ms: u64) -> bool {
     last_ms == 0 || now_ms >= last_ms.saturating_add(cadence_ms)
 }
 
-/// Under `VICTORY_COMMIT_VALVE`, when physical RAM (`< 4 GiB`) or available
+/// Under `VICTORY_COMMIT_VALVE`, when physical RAM (`< 2 GiB`) or available
 /// commit (`< 2 GiB`) is low, compacts the process heap at most once every 5 s
 /// and returns `true` so `host::sweep` can prioritize trimming idle pools.
 pub(crate) fn commit_valve_check_and_compact(now_ms: u64) -> bool {
@@ -475,9 +475,10 @@ mod tests {
 
     #[test]
     fn commit_valve_triggers_on_low_ram_or_commit_and_respects_cadence() {
-        assert!(commit_valve_triggered(3 * GIB, 8 * GIB));
+        assert!(commit_valve_triggered(GIB, 8 * GIB));
         assert!(commit_valve_triggered(8 * GIB, GIB));
-        assert!(!commit_valve_triggered(4 * GIB, 2 * GIB));
+        assert!(!commit_valve_triggered(2 * GIB, 2 * GIB));
+        assert!(!commit_valve_triggered(3 * GIB, 8 * GIB));
         assert!(commit_valve_due(1_000, 0, COMMIT_VALVE_CADENCE_MS));
         assert!(!commit_valve_due(4_999, 1_000, COMMIT_VALVE_CADENCE_MS));
         assert!(commit_valve_due(6_000, 1_000, COMMIT_VALVE_CADENCE_MS));
