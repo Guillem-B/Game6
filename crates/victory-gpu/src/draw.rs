@@ -3233,8 +3233,16 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        let rt_stamp = if crate::host::rt_stamps_enabled() {
+            rt_stamp_kind(self.pipeline as This, p).and_then(|kind| list.rt_stamp_begin(kind, &p.name))
+        } else {
+            None
+        };
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        if let Some(pair) = rt_stamp {
+            list.rt_stamp_end(pair);
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4845,6 +4853,11 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
+        let rt_stamp = if kind == DISPATCH && crate::host::rt_stamps_enabled() {
+            rt_stamp_kind(self.pipeline as This, p).and_then(|kind| list.rt_stamp_begin(kind, &p.name))
+        } else {
+            None
+        };
         let d3d_t = prof_on.then(std::time::Instant::now);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
@@ -4858,6 +4871,9 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        if let Some(pair) = rt_stamp {
+            list.rt_stamp_end(pair);
+        }
         if let Some(t) = d3d_t {
             INDIRECT_PROF[3].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         }
@@ -4913,6 +4929,22 @@ fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
     let (param, _) = stage.user_data?;
     let word = stage.translated().host.user_data.iter().find(|u| u.root == RootType::Other(kind))?;
     Some((param, word.index))
+}
+
+/// Classifies a compute dispatch for `VICTORY_RT_STAMPS=1` GPU telemetry:
+/// builder passes (`pipeline::is_builder`) vs RT trace passes (`SLOT_MEMORY` readers).
+fn rt_stamp_kind(pipeline: This, p: &HostPipeline) -> Option<crate::host::RtStampKind> {
+    if crate::pipeline::is_builder(pipeline) {
+        Some(crate::host::RtStampKind::Builder)
+    } else if p
+        .stages
+        .first()
+        .is_some_and(|s| s.translated().host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY))
+    {
+        Some(crate::host::RtStampKind::Trace)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

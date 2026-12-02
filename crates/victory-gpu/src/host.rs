@@ -1391,6 +1391,31 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rt_stamps_opt_in_and_top5_summary() {
+        use std::ffi::OsStr;
+        assert!(!super::rt_stamps_enabled_from(None));
+        assert!(!super::rt_stamps_enabled_from(Some(OsStr::new("0"))));
+        assert!(super::rt_stamps_enabled_from(Some(OsStr::new("1"))));
+
+        let mut stats = super::RtStampStats::default();
+        // Frequency 1_000_000 ticks/sec => 1_000 ticks = 1.0 ms.
+        stats.record(super::RtStampKind::Builder, "bvh_build_a", 2_000);
+        stats.record(super::RtStampKind::Builder, "bvh_build_b", 1_000);
+        stats.record(super::RtStampKind::Trace, "rt_shadow", 6_000);
+        stats.record(super::RtStampKind::Trace, "rt_gi", 4_000);
+        stats.record(super::RtStampKind::Trace, "rt_refl", 3_000);
+        stats.record(super::RtStampKind::Trace, "rt_tiny", 500);
+
+        let line = stats.format_summary(1_000_000, 2.0);
+        assert!(line.contains("rt_builder_ms=1.500"), "{line}");
+        assert!(line.contains("rt_trace_ms=6.750"), "{line}");
+        assert!(line.contains("rt_shadow=3.000ms(trace,0.5/f)"), "{line}");
+        assert!(line.contains("bvh_build_b=0.500ms(builder,0.5/f)"), "{line}");
+        // 6th smallest pipeline is truncated out of top5.
+        assert!(!line.contains("rt_tiny"), "{line}");
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -1677,6 +1702,9 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// With `VICTORY_RT_STAMPS=1`: per-list RT dispatch GPU timestamp slot
+    /// (zero allocation when disabled).
+    rt_stamps: Mutex<Option<RtStampSlot>>,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -1687,12 +1715,267 @@ static PRELUDE_POOL: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        if let Some(slot) = self.rt_stamps.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            rt_stamps_return(slot);
+        }
         if let Some(prelude) = self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
             if pool.len() < PRELUDE_POOL_CAP {
                 pool.push(prelude);
             }
         }
+    }
+}
+
+/// Kind of RT dispatch measured under `VICTORY_RT_STAMPS=1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RtStampKind {
+    Builder,
+    Trace,
+}
+
+fn rt_stamps_enabled_from(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+/// Whether per-pass RT GPU timestamp telemetry is enabled (`VICTORY_RT_STAMPS=1`,
+/// opt-in, default `0`). When false, zero query heaps are allocated.
+pub(crate) fn rt_stamps_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| rt_stamps_enabled_from(std::env::var_os("VICTORY_RT_STAMPS").as_deref()))
+}
+
+const RT_STAMP_PAIRS: u32 = 512;
+const RT_STAMP_QUERIES: u32 = RT_STAMP_PAIRS * 2;
+
+struct RtStampSlot {
+    heap: ID3D12QueryHeap,
+    readback: ID3D12Resource,
+    data: *const u64,
+    entries: Vec<(RtStampKind, String)>,
+}
+
+// SAFETY: D3D12 query heap and readback buffer with persistent mapping are
+// only accessed under mutex / after GPU fence completion.
+unsafe impl Send for RtStampSlot {}
+
+struct RtStampInflight {
+    fence: u64,
+    frame: u64,
+    slot: RtStampSlot,
+}
+
+struct RtStampStats {
+    since: Option<(std::time::Instant, u64)>,
+    builder_ticks: u64,
+    trace_ticks: u64,
+    per_pipeline: std::collections::HashMap<String, (RtStampKind, u64, u64)>,
+}
+
+impl Default for RtStampStats {
+    fn default() -> Self {
+        Self {
+            since: None,
+            builder_ticks: 0,
+            trace_ticks: 0,
+            per_pipeline: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl RtStampStats {
+    fn record(&mut self, kind: RtStampKind, pipeline: &str, ticks: u64) {
+        match kind {
+            RtStampKind::Builder => self.builder_ticks = self.builder_ticks.saturating_add(ticks),
+            RtStampKind::Trace => self.trace_ticks = self.trace_ticks.saturating_add(ticks),
+        }
+        let entry = self
+            .per_pipeline
+            .entry(pipeline.to_owned())
+            .or_insert((kind, 0, 0));
+        entry.1 = entry.1.saturating_add(ticks);
+        entry.2 = entry.2.saturating_add(1);
+    }
+
+    fn format_summary(&self, frequency: u64, frames: f64) -> String {
+        let freq = frequency.max(1) as f64;
+        let frames = frames.max(1.0);
+        let builder_ms = self.builder_ticks as f64 * 1e3 / freq / frames;
+        let trace_ms = self.trace_ticks as f64 * 1e3 / freq / frames;
+        let mut top: Vec<(&str, RtStampKind, f64, u64)> = self
+            .per_pipeline
+            .iter()
+            .map(|(name, &(kind, ticks, count))| (name.as_str(), kind, ticks as f64 * 1e3 / freq / frames, count))
+            .collect();
+        top.sort_by(|a, b| b.2.total_cmp(&a.2));
+        top.truncate(5);
+        let top5 = top
+            .iter()
+            .map(|(name, kind, ms, count)| {
+                let tag = match kind {
+                    RtStampKind::Builder => "builder",
+                    RtStampKind::Trace => "trace",
+                };
+                format!("{name}={ms:.3}ms({tag},{:.1}/f)", *count as f64 / frames)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "rt_builder_ms={builder_ms:.3}, rt_trace_ms={trace_ms:.3}, top5=[{top5}] (frames={frames:.0})"
+        )
+    }
+}
+
+struct RtStampRing {
+    free: Vec<RtStampSlot>,
+    inflight: std::collections::VecDeque<RtStampInflight>,
+    stats: RtStampStats,
+}
+
+static RT_STAMPS: std::sync::LazyLock<Mutex<RtStampRing>> = std::sync::LazyLock::new(|| {
+    Mutex::new(RtStampRing {
+        free: Vec::new(),
+        inflight: std::collections::VecDeque::new(),
+        stats: RtStampStats::default(),
+    })
+});
+
+fn rt_stamps_acquire() -> Option<RtStampSlot> {
+    {
+        let mut ring = RT_STAMPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut slot) = ring.free.pop() {
+            slot.entries.clear();
+            return Some(slot);
+        }
+    }
+    let device = &host()?.device;
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    let mut readback: Option<ID3D12Resource> = None;
+    let props = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: u64::from(RT_STAMP_QUERIES) * 8,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut mapped = std::ptr::null_mut();
+    // SAFETY: plain query heap and readback buffer creation + persistent map.
+    let ok = unsafe {
+        device
+            .CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: RT_STAMP_QUERIES,
+                    NodeMask: 0,
+                },
+                &mut heap,
+            )
+            .and_then(|()| {
+                device.CreateCommittedResource(
+                    &props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
+            })
+            .and_then(|()| {
+                let b = readback.as_ref().ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, None, Some(&mut mapped))
+            })
+    };
+    if ok.is_err() {
+        return None;
+    }
+    Some(RtStampSlot {
+        heap: heap?,
+        readback: readback?,
+        data: mapped.cast::<u64>(),
+        entries: Vec::new(),
+    })
+}
+
+fn rt_stamps_return(mut slot: RtStampSlot) {
+    slot.entries.clear();
+    let mut ring = RT_STAMPS.lock().unwrap_or_else(|e| e.into_inner());
+    if ring.free.len() < 32 {
+        ring.free.push(slot);
+    }
+}
+
+pub(crate) fn release_upload_prelude(fence: u64, prelude: Prelude) {
+    preludes::release(fence, vec![prelude]);
+}
+
+fn rt_stamps_submit(runs: &[&HostList], fence: u64) {
+    if !rt_stamps_enabled() {
+        return;
+    }
+    let frame = crate::frame::current();
+    let mut taken = Vec::new();
+    for list in runs {
+        let slot = list.rt_stamps.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(slot) = slot {
+            if slot.entries.is_empty() {
+                rt_stamps_return(slot);
+            } else {
+                taken.push(slot);
+            }
+        }
+    }
+    if taken.is_empty() {
+        return;
+    }
+    let mut ring = RT_STAMPS.lock().unwrap_or_else(|e| e.into_inner());
+    for slot in taken {
+        ring.inflight.push_back(RtStampInflight { fence, frame, slot });
+    }
+}
+
+fn rt_stamps_poll(host: &Host) {
+    if !rt_stamps_enabled() {
+        return;
+    }
+    let completed = host.completed_fence();
+    let mut ring = RT_STAMPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last_frame = crate::frame::current();
+    while ring.inflight.front().is_some_and(|e| e.fence <= completed) {
+        let Some(mut item) = ring.inflight.pop_front() else {
+            break;
+        };
+        last_frame = last_frame.max(item.frame);
+        let count = item.slot.entries.len().min(RT_STAMP_PAIRS as usize);
+        // SAFETY: GPU has completed `item.fence`, so `readback` holds resolved timestamps.
+        let stamps = unsafe { std::slice::from_raw_parts(item.slot.data, count * 2) };
+        for (i, (kind, name)) in item.slot.entries.iter().take(count).enumerate() {
+            let ticks = stamps[i * 2 + 1].saturating_sub(stamps[i * 2]);
+            ring.stats.record(*kind, name, ticks);
+        }
+        item.slot.entries.clear();
+        if ring.free.len() < 32 {
+            ring.free.push(item.slot);
+        }
+    }
+    let now = std::time::Instant::now();
+    let (since, start_frame) = *ring.stats.since.get_or_insert((now, last_frame));
+    if now.duration_since(since).as_secs_f64() >= 5.0 {
+        // SAFETY: plain timestamp frequency query.
+        let frequency = unsafe { host.queue.GetTimestampFrequency() }.unwrap_or(1).max(1);
+        let frames = last_frame.saturating_sub(start_frame).max(1) as f64;
+        let line = ring.stats.format_summary(frequency, frames);
+        tracing::info!("rt stamps per frame (VICTORY_RT_STAMPS=1): {line}");
+        ring.stats = RtStampStats {
+            since: Some((now, last_frame)),
+            ..Default::default()
+        };
     }
 }
 
@@ -4642,6 +4925,15 @@ impl Host {
         list
     }
 
+    pub(crate) fn completed_fence(&self) -> u64 {
+        // SAFETY: plain fence query on a live fence.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
+    pub(crate) fn acquire_upload_prelude(&self) -> Option<Prelude> {
+        preludes::acquire(|| self.completed_fence()).or_else(|| self.make_prelude())
+    }
+
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
         // SAFETY: plain object creation.
@@ -4732,6 +5024,7 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                rt_stamps: Mutex::new(None),
             })
         }
     }
@@ -6534,6 +6827,7 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
+                crate::memory::flush_reserved(self, *submitted);
                 let _ = flush_mapped(&self.device, &self.queue);
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
@@ -6542,6 +6836,8 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            rt_stamps_submit(runs, *submitted);
+            rt_stamps_poll(self);
             preludes::release(*submitted, pooled_preludes);
             awake::sent(&self.device);
             prof_mark(10);
@@ -6612,6 +6908,9 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
+                if _i == 0 {
+                    crate::memory::flush_reserved(self, *submitted);
+                }
                 let _ = flush_mapped(&self.device, &self.queue);
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
@@ -6667,6 +6966,8 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
             }
             let _ = (_i, started);
         }
+        rt_stamps_submit(runs, *submitted);
+        rt_stamps_poll(self);
         preludes::release(*submitted, pooled_preludes);
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
@@ -7039,6 +7340,41 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
 }
 
 impl HostList {
+    /// Begins a GPU timestamp pair for an RT dispatch when `VICTORY_RT_STAMPS=1`.
+    /// Returns the pair index to pass to [`HostList::rt_stamp_end`], or `None`
+    /// when disabled or when the per-list pair budget is full.
+    pub(crate) fn rt_stamp_begin(&self, kind: RtStampKind, pipeline: &str) -> Option<u32> {
+        if !rt_stamps_enabled() {
+            return None;
+        }
+        let mut guard = self.rt_stamps.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = rt_stamps_acquire();
+        }
+        let slot = guard.as_mut()?;
+        let pair = slot.entries.len() as u32;
+        if pair >= RT_STAMP_PAIRS {
+            return None;
+        }
+        slot.entries.push((kind, pipeline.to_owned()));
+        // SAFETY: an open list and a live timestamp query heap.
+        unsafe {
+            self.list.EndQuery(&slot.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2);
+        }
+        Some(pair)
+    }
+
+    /// Ends a GPU timestamp pair started by [`HostList::rt_stamp_begin`].
+    pub(crate) fn rt_stamp_end(&self, pair: u32) {
+        let guard = self.rt_stamps.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.as_ref() {
+            // SAFETY: an open list and a live timestamp query heap.
+            unsafe {
+                self.list.EndQuery(&slot.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2 + 1);
+            }
+        }
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -7135,6 +7471,25 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        if rt_stamps_enabled() {
+            let guard = self.rt_stamps.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = guard.as_ref()
+                && !slot.entries.is_empty()
+            {
+                let count = (slot.entries.len() as u32).min(RT_STAMP_PAIRS);
+                // SAFETY: an open list, our timestamp query heap and readback buffer.
+                unsafe {
+                    self.list.ResolveQueryData(
+                        &slot.heap,
+                        D3D12_QUERY_TYPE_TIMESTAMP,
+                        0,
+                        count * 2,
+                        &slot.readback,
+                        0,
+                    );
+                }
+            }
+        }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -7184,6 +7539,11 @@ impl HostList {
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if rt_stamps_enabled() {
+            if let Some(slot) = self.rt_stamps.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                rt_stamps_return(slot);
+            }
+        }
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);

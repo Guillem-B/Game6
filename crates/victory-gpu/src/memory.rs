@@ -82,6 +82,14 @@ const COPIES: u32 = (1 << 12) - 1;
 const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
 const ARENA: u64 = 64 << 20;
+/// Chunks of 64 MiB in one reserved arena (31 * 64 MiB = 1984 MiB < 2 GiB,
+/// strictly within signed/unsigned 32-bit raw UAV byte offsets).
+const ONE_ARENA_CHUNKS: usize = 31;
+const ONE_ARENA_BYTES: u64 = ONE_ARENA_CHUNKS as u64 * ARENA;
+const PAGES_PER_CHUNK: usize = (ARENA / PAGE) as usize;
+const TILES_PER_CHUNK: u32 = PAGES_PER_CHUNK as u32;
+/// Maximum power-of-two shift for cold static arena sweep backoff (1 << 4 = 16x).
+const COLD_MAX_SHIFT: u8 = 4;
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
@@ -118,11 +126,138 @@ pub(crate) enum Use {
     Builds { back: bool },
 }
 
+/// A copy slot in [`Memory::copies`]: either a title/legacy [`Shadow`] buffer
+/// or a single reserved virtual arena backed by on-demand 64 MiB default heaps.
+enum CopySlot {
+    Shadow(Arc<Shadow>),
+    Reserved { buffer: ID3D12Resource, len: u64 },
+}
+
+impl CopySlot {
+    fn buffer(&self) -> &ID3D12Resource {
+        match self {
+            CopySlot::Shadow(s) => &s.buffer,
+            CopySlot::Reserved { buffer, .. } => buffer,
+        }
+    }
+
+    fn len(&self) -> u64 {
+        match self {
+            CopySlot::Shadow(s) => s.span().1,
+            CopySlot::Reserved { len, .. } => *len,
+        }
+    }
+
+    fn as_shadow(&self) -> Option<&Arc<Shadow>> {
+        match self {
+            CopySlot::Shadow(s) => Some(s),
+            CopySlot::Reserved { .. } => None,
+        }
+    }
+}
+
+/// A single reserved virtual buffer (`ONE_ARENA_BYTES = 1984 MiB`) mapped in
+/// 64 MiB physical default-heap chunks on demand via `UpdateTileMappings`.
+struct ReservedArena {
+    copy: usize,
+    buffer: ID3D12Resource,
+    heaps: Vec<ID3D12Heap>,
+    mapped_chunks: usize,
+}
+
+struct PendingTileMap {
+    buffer: ID3D12Resource,
+    chunk_index: u32,
+    heap: ID3D12Heap,
+}
+
+struct PendingUpload {
+    buffer: ID3D12Resource,
+    dst_offset: u64,
+    data: Vec<u8>,
+}
+
+struct UploadRingChunk {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+    capacity: usize,
+    fence: u64,
+}
+
+// SAFETY: D3D12 upload buffer and its persistent mapping are accessed only
+// under `RESERVED_QUEUE` after the GPU fence retires them.
+unsafe impl Send for UploadRingChunk {}
+
+#[derive(Default)]
+struct ReservedQueue {
+    tile_maps: Vec<PendingTileMap>,
+    uploads: Vec<PendingUpload>,
+    ring: Vec<UploadRingChunk>,
+}
+
+static RESERVED_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RESERVED_QUEUE: Mutex<ReservedQueue> = Mutex::new(ReservedQueue {
+    tile_maps: Vec::new(),
+    uploads: Vec::new(),
+    ring: Vec::new(),
+});
+
+/// Pure layout calculation for a chunk & page inside a single reserved arena.
+/// Returns `Some((chunk_byte_offset, page_byte_offset))` if within the
+/// `31 * 64 MiB = 1984 MiB` (`< 2 GiB`) arena bounds, or `None` when the arena
+/// is full (triggering fallback to a second reserved arena or legacy `another`).
+fn one_arena_slot(chunk_index: usize, page_in_chunk: usize) -> Option<(u64, u32)> {
+    if chunk_index >= ONE_ARENA_CHUNKS || page_in_chunk >= PAGES_PER_CHUNK {
+        return None;
+    }
+    let chunk_offset = chunk_index as u64 * ARENA;
+    let page_offset = chunk_offset + page_in_chunk as u64 * PAGE;
+    debug_assert!(page_offset + PAGE <= ONE_ARENA_BYTES);
+    debug_assert!(ONE_ARENA_BYTES < (1u64 << 31));
+    debug_assert!(page_offset % PAGE == 0);
+    Some((chunk_offset, page_offset as u32))
+}
+
+fn one_arena_enabled_from(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
+/// Whether BVH arenas use a single 1984 MiB reserved resource mapped in 64 MiB
+/// chunks (`VICTORY_BVH_ONE_ARENA=0` opts out to legacy per-arena shadows).
+fn one_arena_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| one_arena_enabled_from(std::env::var_os("VICTORY_BVH_ONE_ARENA").as_deref()))
+}
+
+fn cold_skip_enabled_from(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
+/// Whether stable static packed arena pages apply progressive sweep backoff
+/// (`VICTORY_BVH_COLD_SKIP=0` opts out).
+fn cold_skip_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cold_skip_enabled_from(std::env::var_os("VICTORY_BVH_COLD_SKIP").as_deref()))
+}
+
+fn is_cold_candidate(frame: u64, born: u64, theirs: bool, taken: u64) -> bool {
+    theirs && taken != 0 && frame.saturating_sub(born) > YOUNG
+}
+
+fn cold_backoff_skips(streak: u8) -> u8 {
+    let shift = streak.min(COLD_MAX_SHIFT);
+    (1u8 << shift).saturating_sub(1)
+}
+
 /// A page of title memory in an arena.
 struct Held {
-    /// Where in the arena's memory, and the arena's place in `copies`.
+    /// Where in the arena's memory (CPU pointer for legacy arenas, byte offset
+    /// for reserved arenas), and the arena's place in `copies`.
     at: usize,
     copy: usize,
+    /// CPU-side 64 KiB mirror for reserved-arena dword diffing (`None` for
+    /// legacy arenas whose mirror lives at `at`).
+    mirror: Option<Box<[u8]>>,
     /// The write-watch asking after which it was last taken (0: never).
     taken: u64,
     /// The frame it was last looked at in, and the one it came in.
@@ -132,6 +267,9 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    /// Cold static arena sweep backoff (`VICTORY_BVH_COLD_SKIP`).
+    cold_streak: u8,
+    cold_skip: u8,
 }
 
 /// A packed structure the builder came to.
@@ -148,11 +286,15 @@ struct Memory {
     directory: (*mut u32, Arc<Shadow>),
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`.
-    copies: Vec<Arc<Shadow>>,
+    copies: Vec<CopySlot>,
     /// Places of title buffers' copies among `copies`.
     numbers: HashMap<usize, usize>,
-    /// Arenas: place in `copies`, address.
+    /// Legacy arenas: place in `copies`, address.
     arenas: Vec<(usize, usize)>,
+    /// Reserved virtual arenas (`VICTORY_BVH_ONE_ARENA`).
+    reserved: Vec<ReservedArena>,
+    /// Set if `CreateReservedResource` failed so we stay on legacy fallback.
+    reserved_failed: bool,
     /// By title page.
     pages: HashMap<u64, Held>,
     /// Their numbers in the order they came, and where the sweep is.
@@ -165,7 +307,7 @@ struct Memory {
     /// Their addresses in the order they came, and where the sweep is.
     packed_order: Vec<u64>,
     packed_sweep: usize,
-    /// Places of pages that are free: the copy, the address in the arena.
+    /// Places of pages that are free: the copy, the address/offset in the arena.
     free: Vec<(usize, usize)>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
@@ -196,6 +338,7 @@ struct Stats {
     /// Pages looked at, bytes that changed, packed structures sent.
     looked: u64,
     changed: u64,
+    cold_skipped: u64,
     packed: u64,
     packed_bytes: u64,
     gone: u64,
@@ -240,6 +383,8 @@ impl Memory {
             copies: Vec::new(),
             numbers: HashMap::new(),
             arenas: Vec::new(),
+            reserved: Vec::new(),
+            reserved_failed: false,
             pages: HashMap::new(),
             order: Vec::new(),
             sweep: 0,
@@ -320,10 +465,21 @@ impl Memory {
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             return None;
         }
-        self.copies.push(shadow);
+        self.copies.push(CopySlot::Shadow(shadow));
         let n = self.copies.len() - 1;
         self.numbers.insert(key, n);
         Some(n)
+    }
+
+    /// Registers a reserved arena buffer as a single copy slot.
+    fn number_reserved(&mut self, buffer: ID3D12Resource, len: u64) -> Option<usize> {
+        if self.copies.len() >= COPIES as usize {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros"));
+            return None;
+        }
+        self.copies.push(CopySlot::Reserved { buffer, len });
+        Some(self.copies.len() - 1)
     }
 
     /// Gives `page` a place, if it has none and the memory is the title's;
@@ -396,8 +552,132 @@ impl Memory {
         true
     }
 
-    /// Another arena's pages.
+    /// Another 64 MiB arena chunk: prefers a single 1984 MiB reserved buffer
+    /// mapped in 64 MiB physical default-heap chunks (`VICTORY_BVH_ONE_ARENA`),
+    /// falling back cleanly to a second reserved arena or legacy `another_legacy`.
     fn another(&mut self) -> bool {
+        if one_arena_enabled() && !self.reserved_failed && self.another_reserved() {
+            return true;
+        }
+        self.another_legacy()
+    }
+
+    /// Maps one 64 MiB default-heap chunk into the active reserved virtual arena
+    /// (creating a new 1984 MiB reserved resource when empty or when 31 chunks fill).
+    fn another_reserved(&mut self) -> bool {
+        let Some(host) = host() else {
+            return false;
+        };
+        let need_new = self
+            .reserved
+            .last()
+            .is_none_or(|a| a.mapped_chunks >= ONE_ARENA_CHUNKS);
+        if need_new {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Alignment: 0,
+                Width: ONE_ARENA_BYTES,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: valid reserved buffer descriptor on a live D3D12 device.
+            let res = unsafe {
+                host.device.CreateReservedResource(
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            };
+            let buffer = match res.ok().and(buffer) {
+                Some(b) => b,
+                None => {
+                    self.reserved_failed = true;
+                    tracing::warn!(
+                        bytes = ONE_ARENA_BYTES,
+                        "VICTORY_BVH_ONE_ARENA: CreateReservedResource failed; falling back to legacy per-arena shadows"
+                    );
+                    return false;
+                }
+            };
+            let arena_id = self.reserved.len();
+            crate::host::name(&buffer, || format!("title memory by address: reserved arena {arena_id} ({} MiB)", ONE_ARENA_BYTES >> 20));
+            let Some(copy) = self.number_reserved(buffer.clone(), ONE_ARENA_BYTES) else {
+                return false;
+            };
+            tracing::info!(
+                arena = arena_id,
+                copy_slot = copy,
+                mb = ONE_ARENA_BYTES >> 20,
+                "VICTORY_BVH_ONE_ARENA: created reserved virtual arena"
+            );
+            self.reserved.push(ReservedArena {
+                copy,
+                buffer,
+                heaps: Vec::new(),
+                mapped_chunks: 0,
+            });
+        }
+        let Some(arena) = self.reserved.last_mut() else {
+            return false;
+        };
+        let chunk_idx = arena.mapped_chunks;
+        if one_arena_slot(chunk_idx, 0).is_none() {
+            return false;
+        }
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: ARENA,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain 64 MiB default heap for buffer tile mapping.
+        let heap = match unsafe { host.device.CreateHeap(&heap_desc, &mut heap) }.ok().and(heap) {
+            Some(h) => h,
+            None => {
+                tracing::warn!(
+                    chunk = chunk_idx,
+                    "VICTORY_BVH_ONE_ARENA: CreateHeap (64 MiB) failed; falling back to legacy arena"
+                );
+                return false;
+            }
+        };
+        {
+            let mut q = RESERVED_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            q.tile_maps.push(PendingTileMap {
+                buffer: arena.buffer.clone(),
+                chunk_index: chunk_idx as u32,
+                heap: heap.clone(),
+            });
+            RESERVED_PENDING.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let copy = arena.copy;
+        arena.heaps.push(heap);
+        arena.mapped_chunks += 1;
+        // The lowest offset first.
+        self.free.extend(
+            (0..PAGES_PER_CHUNK)
+                .rev()
+                .filter_map(|i| one_arena_slot(chunk_idx, i).map(|(_, off)| (copy, off as usize))),
+        );
+        true
+    }
+
+    /// Legacy per-arena path (`VICTORY_BVH_ONE_ARENA=0` or fallback).
+    fn another_legacy(&mut self) -> bool {
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
             return false;
         };
@@ -412,9 +692,27 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        let (offset, mirror) = match &self.copies[copy] {
+            CopySlot::Shadow(s) => (at as u64 - s.span().0, None),
+            CopySlot::Reserved { .. } => (at as u64, Some(vec![0u8; PAGE as usize].into_boxed_slice())),
+        };
+        self.pages.insert(
+            page,
+            Held {
+                at,
+                copy,
+                mirror,
+                taken: 0,
+                looked: u64::MAX,
+                born: self.frame,
+                owners: 0,
+                theirs: false,
+                cold_streak: 0,
+                cold_skip: 0,
+            },
+        );
         self.order.push(page);
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        fill(self.entry(page), copy, offset);
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -445,10 +743,18 @@ impl Memory {
 
     /// Looks at some of the pages and packed structures again.
     fn look_again(&mut self) {
+        let cold_on = cold_skip_enabled();
         for _ in 0..self.order.len().div_ceil(SWEEP) {
             self.sweep = (self.sweep + 1) % self.order.len();
             let page = self.order[self.sweep];
-            if self.pages.contains_key(&page) {
+            if let Some(held) = self.pages.get_mut(&page) {
+                if cold_on && is_cold_candidate(self.frame, held.born, held.theirs, held.taken) {
+                    if held.cold_skip > 0 {
+                        held.cold_skip -= 1;
+                        self.stats.cold_skipped += 1;
+                        continue;
+                    }
+                }
                 self.bring(page, page + 1);
             } else {
                 self.order.swap_remove(self.sweep);
@@ -481,8 +787,11 @@ impl Memory {
             return;
         }
         // (Its pages hold what the CPU writes beside the builder's scratch.)
-        self.copies[n].keep_stores();
-        let (first, len) = self.copies[n].span();
+        let Some(shadow) = self.copies[n].as_shadow() else {
+            return;
+        };
+        shadow.keep_stores();
+        let (first, len) = shadow.span();
         tracing::info!(
             start = format_args!("{first:#x}"),
             len,
@@ -532,22 +841,59 @@ impl Memory {
             let now = answer.as_ref().map_or(1, |a| a.0);
             let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
             if !stale {
+                if is_cold_candidate(frame, held.born, held.theirs, held.taken) {
+                    held.cold_streak = held.cold_streak.saturating_add(1).min(COLD_MAX_SHIFT);
+                    held.cold_skip = cold_backoff_skips(held.cold_streak);
+                }
                 continue;
             }
+            held.cold_streak = 0;
+            held.cold_skip = 0;
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
-            let shadow = &self.copies[held.copy];
-            let base = held.at - shadow.span().0 as usize;
-            let mut title = [0u8; PIECE];
-            for piece in (0..PAGE as usize).step_by(PIECE) {
-                let from = (page * PAGE) as usize + piece;
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
-                // SAFETY: a page of an arena of ours, under the mutex.
-                let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(&title, ours, never) as u64 * 4;
-            }
-            if never {
-                shadow.resend(base, base + PAGE as usize);
+            let copy_slot = &self.copies[held.copy];
+            if let Some(mirror) = held.mirror.as_mut() {
+                let mut title = [0u8; PIECE];
+                if never {
+                    for piece in (0..PAGE as usize).step_by(PIECE) {
+                        let from = (page * PAGE) as usize + piece;
+                        crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
+                        mirror[piece..piece + PIECE].copy_from_slice(&title);
+                    }
+                    self.stats.changed += PAGE;
+                    queue_reserved_upload(copy_slot.buffer(), held.at as u64, mirror.to_vec());
+                } else {
+                    let mut runs = Vec::new();
+                    for piece in (0..PAGE as usize).step_by(PIECE) {
+                        let from = (page * PAGE) as usize + piece;
+                        crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
+                        let ours = &mut mirror[piece..piece + PIECE];
+                        self.stats.changed += merge_runs(
+                            &title,
+                            ours,
+                            false,
+                            held.at as u64 + piece as u64,
+                            &mut runs,
+                        ) as u64
+                            * 4;
+                    }
+                    if !runs.is_empty() {
+                        queue_reserved_uploads(copy_slot.buffer(), runs);
+                    }
+                }
+            } else if let Some(shadow) = copy_slot.as_shadow() {
+                let base = held.at - shadow.span().0 as usize;
+                let mut title = [0u8; PIECE];
+                for piece in (0..PAGE as usize).step_by(PIECE) {
+                    let from = (page * PAGE) as usize + piece;
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
+                    // SAFETY: a page of an arena of ours, under the mutex.
+                    let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
+                    self.stats.changed += merge(&title, ours, never) as u64 * 4;
+                }
+                if never {
+                    shadow.resend(base, base + PAGE as usize);
+                }
             }
         }
         self.stats.micros += started.elapsed().as_micros() as u64;
@@ -611,6 +957,10 @@ impl Memory {
             self.stats.packed_bytes += len;
         }
         for page in page..=last {
+            if let Some(held) = self.pages.get_mut(&page) {
+                held.cold_streak = 0;
+                held.cold_skip = 0;
+            }
             let from = address.max(page * PAGE) - page * PAGE;
             let to = (address + len).min((page + 1) * PAGE) - page * PAGE;
             self.take(page, from as usize, to as usize, true);
@@ -642,8 +992,61 @@ impl Memory {
     /// a submission; `whole`: sent whether they differ from those last taken
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
-        let Some(held) = self.pages.get(&page) else { return };
-        let shadow = &self.copies[held.copy];
+        let Some(held) = self.pages.get_mut(&page) else { return };
+        held.cold_streak = 0;
+        held.cold_skip = 0;
+        let copy_slot = &self.copies[held.copy];
+        if let Some(mirror) = held.mirror.as_mut() {
+            let mut title = [0u8; PIECE];
+            if whole {
+                let mut at = from;
+                while at < to {
+                    let n = (PIECE - at % PIECE).min(to - at);
+                    crate::host::copy_mapped(
+                        title.as_mut_ptr(),
+                        (page as usize * PAGE as usize + at) as *const u8,
+                        n,
+                        false,
+                    );
+                    mirror[at..at + n].copy_from_slice(&title[..n]);
+                    at += n;
+                }
+                if to > from {
+                    queue_reserved_upload(
+                        copy_slot.buffer(),
+                        held.at as u64 + from as u64,
+                        mirror[from..to].to_vec(),
+                    );
+                }
+            } else {
+                let mut runs = Vec::new();
+                let mut at = from;
+                while at < to {
+                    let n = (PIECE - at % PIECE).min(to - at);
+                    crate::host::copy_mapped(
+                        title.as_mut_ptr(),
+                        (page as usize * PAGE as usize + at) as *const u8,
+                        n,
+                        false,
+                    );
+                    let ours = &mut mirror[at..at + n];
+                    if ours != &title[..n] {
+                        if n % 4 == 0 && at % 4 == 0 {
+                            merge_runs(&title[..n], ours, false, held.at as u64 + at as u64, &mut runs);
+                        } else {
+                            ours.copy_from_slice(&title[..n]);
+                            runs.push((held.at as u64 + at as u64, ours.to_vec()));
+                        }
+                    }
+                    at += n;
+                }
+                if !runs.is_empty() {
+                    queue_reserved_uploads(copy_slot.buffer(), runs);
+                }
+            }
+            return;
+        }
+        let Some(shadow) = copy_slot.as_shadow() else { return };
         let base = held.at - shadow.span().0 as usize;
         let mut title = [0u8; PIECE];
         let mut at = from;
@@ -740,9 +1143,10 @@ impl Memory {
             self.map(page);
             if let Some(k) = self.copy_of(page)
                 && !self.pages.contains_key(&page)
+                && let Some(shadow) = self.copies[k].as_shadow()
             {
-                self.copies[k].refresh(list, at, n);
-                self.copies[k].gpu_writes(list, at, n);
+                shadow.refresh(list, at, n);
+                shadow.gpu_writes(list, at, n);
                 self.stats.back += 1;
             }
             at += n;
@@ -754,9 +1158,11 @@ impl Memory {
     fn bring_up(&self, list: &HostList) {
         let (start, len) = self.directory.1.span();
         self.directory.1.refresh(list, start, len);
-        for shadow in &self.copies {
-            let (start, len) = shadow.span();
-            shadow.refresh(list, start, len);
+        for copy in &self.copies {
+            if let Some(shadow) = copy.as_shadow() {
+                let (start, len) = shadow.span();
+                shadow.refresh(list, start, len);
+            }
         }
     }
 
@@ -769,14 +1175,17 @@ impl Memory {
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
+        let reserved_chunks: usize = self.reserved.iter().map(|r| r.mapped_chunks).sum();
         tracing::info!(
-            "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
-             {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
+            "title memory by address: {} pages ({} MB) in {} arenas ({} reserved chunks in {} reserved), {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
+             {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.0} cold skipped ({} total), {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
+            reserved_chunks,
+            self.reserved.len(),
             self.copies.len(),
             s.uses[0] as f64 / frames,
             s.uses[1] as f64 / frames,
@@ -784,6 +1193,8 @@ impl Memory {
             s.unknown as f64 / frames,
             s.back as f64 / frames,
             s.looked as f64 / frames,
+            s.cold_skipped as f64 / frames,
+            s.cold_skipped,
             s.changed as f64 / 1024.0 / frames,
             s.packed as f64 / frames,
             self.packed.len(),
@@ -894,6 +1305,241 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
         }
     }
     changed
+}
+
+/// Dword-level diffing for reserved-arena CPU mirrors: updates `ours` in place
+/// and appends contiguous changed dword runs `(dst_offset, bytes)` to `out`.
+fn merge_runs(
+    title: &[u8],
+    ours: &mut [u8],
+    never: bool,
+    base_offset: u64,
+    out: &mut Vec<(u64, Vec<u8>)>,
+) -> usize {
+    if never {
+        ours.copy_from_slice(title);
+        out.push((base_offset, ours.to_vec()));
+        return title.len() / 4;
+    }
+    if ours == title {
+        return 0;
+    }
+    let mut changed = 0usize;
+    let mut run_start: Option<usize> = None;
+    for (idx, (t, o)) in title.chunks_exact(4).zip(ours.chunks_exact_mut(4)).enumerate() {
+        if t != o {
+            o.copy_from_slice(t);
+            changed += 1;
+            if run_start.is_none() {
+                run_start = Some(idx * 4);
+            }
+        } else if let Some(start) = run_start.take() {
+            let end = idx * 4;
+            out.push((base_offset + start as u64, title[start..end].to_vec()));
+        }
+    }
+    if let Some(start) = run_start {
+        let end = (title.len() / 4) * 4;
+        out.push((base_offset + start as u64, title[start..end].to_vec()));
+    }
+    changed
+}
+
+fn queue_reserved_upload(buffer: &ID3D12Resource, dst_offset: u64, data: Vec<u8>) {
+    if data.is_empty() {
+        return;
+    }
+    let mut q = RESERVED_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    q.uploads.push(PendingUpload {
+        buffer: buffer.clone(),
+        dst_offset,
+        data,
+    });
+    RESERVED_PENDING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn queue_reserved_uploads(buffer: &ID3D12Resource, runs: Vec<(u64, Vec<u8>)>) {
+    if runs.is_empty() {
+        return;
+    }
+    let mut q = RESERVED_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    for (dst_offset, data) in runs {
+        if !data.is_empty() {
+            q.uploads.push(PendingUpload {
+                buffer: buffer.clone(),
+                dst_offset,
+                data,
+            });
+        }
+    }
+    RESERVED_PENDING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn buffer_barrier(
+    buffer: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed pointer valid while the barrier is submitted.
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// Flushes pending `UpdateTileMappings` and transient-ring `CopyBufferRegion`
+/// uploads for `VICTORY_BVH_ONE_ARENA` on `host`'s direct queue before any
+/// command list in the submission runs. Caller must hold the host submission lock.
+pub(crate) fn flush_reserved(host: &crate::host::Host, fence_value: u64) {
+    if !RESERVED_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let (tile_maps, uploads) = {
+        let mut q = RESERVED_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut q.tile_maps), std::mem::take(&mut q.uploads))
+    };
+    let queue = host.queue();
+    for map in &tile_maps {
+        let region_start = D3D12_TILED_RESOURCE_COORDINATE {
+            X: map.chunk_index * TILES_PER_CHUNK,
+            Y: 0,
+            Z: 0,
+            Subresource: 0,
+        };
+        let region_size = D3D12_TILE_REGION_SIZE {
+            NumTiles: TILES_PER_CHUNK,
+            UseBox: false.into(),
+            Width: TILES_PER_CHUNK,
+            Height: 1,
+            Depth: 1,
+        };
+        let range_flag = D3D12_TILE_RANGE_FLAG_NONE;
+        let heap_offset = 0u32;
+        let range_count = TILES_PER_CHUNK;
+        // SAFETY: valid reserved buffer, 64 MiB default heap, and serialized host queue.
+        unsafe {
+            queue.UpdateTileMappings(
+                &map.buffer,
+                1,
+                Some(&region_start),
+                Some(&region_size),
+                &map.heap,
+                1,
+                Some(&range_flag),
+                Some(&heap_offset),
+                Some(&range_count),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+    }
+    if uploads.is_empty() {
+        return;
+    }
+    let total_bytes: usize = uploads.iter().map(|u| u.data.len()).sum();
+    if total_bytes == 0 {
+        return;
+    }
+    let completed = host.completed_fence();
+    let chunk = {
+        let mut q = RESERVED_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        // Reuse the smallest retired upload buffer that fits `total_bytes`.
+        let best = q
+            .ring
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.fence <= completed && c.capacity >= total_bytes)
+            .min_by_key(|(_, c)| c.capacity)
+            .map(|(i, _)| i);
+        // Trim excess retired buffers if the pool grew large.
+        let mut chosen = best.map(|i| q.ring.swap_remove(i));
+        if q.ring.len() > 8 {
+            q.ring.retain(|c| c.fence > completed);
+        }
+        if chosen.is_none() {
+            let cap = total_bytes.next_power_of_two().max(4 << 20);
+            if let Some((buffer, data)) = host.upload_buffer(cap as u64) {
+                crate::host::name(&buffer, || format!("VICTORY_BVH_ONE_ARENA upload ring ({} KiB)", cap >> 10));
+                chosen = Some(UploadRingChunk {
+                    buffer,
+                    data,
+                    capacity: cap,
+                    fence: 0,
+                });
+            }
+        }
+        chosen
+    };
+    let Some(mut chunk) = chunk else {
+        tracing::warn!(total_bytes, "VICTORY_BVH_ONE_ARENA: failed to allocate transient upload buffer");
+        return;
+    };
+    let Some((allocator, cmd_list)) = host.acquire_upload_prelude() else {
+        let mut q = RESERVED_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.ring.push(chunk);
+        return;
+    };
+    let mut unique_dsts: Vec<ID3D12Resource> = Vec::new();
+    let mut copies: Vec<(usize, u64, u64, u64)> = Vec::with_capacity(uploads.len());
+    let mut cursor = 0usize;
+    for u in &uploads {
+        let dst_idx = if let Some(i) = unique_dsts.iter().position(|r| r == &u.buffer) {
+            i
+        } else {
+            unique_dsts.push(u.buffer.clone());
+            unique_dsts.len() - 1
+        };
+        let len = u.data.len();
+        // SAFETY: `chunk.capacity >= total_bytes` and `chunk.data` is persistently mapped.
+        unsafe {
+            std::ptr::copy_nonoverlapping(u.data.as_ptr(), chunk.data.add(cursor), len);
+        }
+        copies.push((dst_idx, u.dst_offset, cursor as u64, len as u64));
+        cursor += len;
+    }
+    let recorded: windows::core::Result<()> = unsafe {
+        (|| {
+            allocator.Reset()?;
+            cmd_list.Reset(&allocator, None)?;
+            let to_copy: Vec<D3D12_RESOURCE_BARRIER> = unique_dsts
+                .iter()
+                .map(|r| buffer_barrier(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST))
+                .collect();
+            if !to_copy.is_empty() {
+                cmd_list.ResourceBarrier(&to_copy);
+            }
+            for &(dst_idx, dst_offset, src_offset, len) in &copies {
+                cmd_list.CopyBufferRegion(&unique_dsts[dst_idx], dst_offset, &chunk.buffer, src_offset, len);
+            }
+            let to_uav: Vec<D3D12_RESOURCE_BARRIER> = unique_dsts
+                .iter()
+                .map(|r| buffer_barrier(r, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                .collect();
+            if !to_uav.is_empty() {
+                cmd_list.ResourceBarrier(&to_uav);
+            }
+            cmd_list.Close()?;
+            let list: ID3D12CommandList = windows::core::Interface::cast(&cmd_list)?;
+            queue.ExecuteCommandLists(&[Some(list)]);
+            Ok(())
+        })()
+    };
+    if let Err(e) = recorded {
+        tracing::warn!(error = %e, "VICTORY_BVH_ONE_ARENA: upload prelude failed");
+    }
+    chunk.fence = fence_value;
+    {
+        let mut q = RESERVED_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.ring.push(chunk);
+    }
+    crate::host::release_upload_prelude(fence_value, (allocator, cmd_list));
 }
 
 /// Before a draw whose shader reads title memory by address: what its
@@ -1046,9 +1692,8 @@ pub(crate) fn ready(
             (base, 0)
         }
     };
-    for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
-        let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+    for (n, copy) in m.copies.iter().enumerate().skip(made as usize) {
+        heap.raw_uav_at(base + 1 + n as u32, copy.buffer(), 0, copy.len());
     }
     m.heaps.insert(key, (base, m.copies.len() as u32));
     // Every copy by every list that has come to by-address memory, whoever
@@ -1243,9 +1888,12 @@ mod dump {
                 }
                 text += &format!("frame {}\n", self.frame);
                 for (page, held) in &self.pages {
-                    let arena = self.arenas.iter().position(|a| a.0 == held.copy).unwrap_or(usize::MAX);
-                    let at = held.at - self.arenas[arena].1;
-                    text += &format!("{:#x} {arena} {at:#x}\n", page * PAGE);
+                    if let Some(arena) = self.arenas.iter().position(|a| a.0 == held.copy) {
+                        let at = held.at - self.arenas[arena].1;
+                        text += &format!("{:#x} {arena} {at:#x}\n", page * PAGE);
+                    } else {
+                        text += &format!("{:#x} reserved:{} {:#x}\n", page * PAGE, held.copy, held.at);
+                    }
                 }
                 let _ = std::fs::write(folder.join("pages.txt"), text);
                 for (n, (_, data)) in copies.iter().enumerate() {
@@ -1264,7 +1912,7 @@ mod dump {
             let Some(host) = host() else { return };
             let mut copies = Vec::new();
             for &(n, _) in &self.arenas {
-                let buffer = &self.copies[n].buffer;
+                let buffer = self.copies[n].buffer();
                 let Some((to, data)) = host.shared_buffer(ARENA) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
@@ -1342,5 +1990,77 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn one_arena_slot_bounds_alignment_and_chunk32_fallback() {
+        use std::ffi::OsStr;
+        assert!(one_arena_enabled_from(None));
+        assert!(one_arena_enabled_from(Some(OsStr::new("1"))));
+        assert!(!one_arena_enabled_from(Some(OsStr::new("0"))));
+
+        // Strictly < 2 GiB (31 * 64 MiB = 1984 MiB).
+        assert_eq!(ONE_ARENA_CHUNKS, 31);
+        assert_eq!(ONE_ARENA_BYTES, 31 * (64 << 20));
+        assert!(ONE_ARENA_BYTES < (1u64 << 31));
+
+        // First chunk, first page.
+        assert_eq!(one_arena_slot(0, 0), Some((0, 0)));
+        // First chunk, second page: 64 KiB aligned.
+        assert_eq!(one_arena_slot(0, 1), Some((0, PAGE as u32)));
+        // Last valid chunk (index 30 = 31st chunk), last valid page (1023).
+        let (chunk_off, page_off) = one_arena_slot(30, PAGES_PER_CHUNK - 1).expect("31st chunk fits");
+        assert_eq!(chunk_off, 30 * ARENA);
+        assert_eq!(u64::from(page_off), 30 * ARENA + (PAGES_PER_CHUNK as u64 - 1) * PAGE);
+        assert_eq!(u64::from(page_off) % PAGE, 0);
+        assert!(u64::from(page_off) + PAGE == ONE_ARENA_BYTES);
+        assert!(u64::from(page_off) + PAGE < (1u64 << 31));
+
+        // Chunk 32 (0-based index 31) transitions cleanly to fallback (None).
+        assert_eq!(one_arena_slot(31, 0), None);
+        // Out-of-bounds page within a chunk also returns None.
+        assert_eq!(one_arena_slot(0, PAGES_PER_CHUNK), None);
+    }
+
+    #[test]
+    fn cold_skip_backoff_and_opt_out() {
+        use std::ffi::OsStr;
+        assert!(cold_skip_enabled_from(None));
+        assert!(cold_skip_enabled_from(Some(OsStr::new("1"))));
+        assert!(!cold_skip_enabled_from(Some(OsStr::new("0"))));
+
+        // Must be theirs, taken, and older than YOUNG.
+        assert!(!is_cold_candidate(10, 10, true, 1));
+        assert!(!is_cold_candidate(10 + YOUNG, 10, true, 1));
+        assert!(!is_cold_candidate(10 + YOUNG + 1, 10, false, 1));
+        assert!(!is_cold_candidate(10 + YOUNG + 1, 10, true, 0));
+        assert!(is_cold_candidate(10 + YOUNG + 1, 10, true, 1));
+
+        // Progressive backoff up to 16x (15 skipped visits between checks).
+        assert_eq!(cold_backoff_skips(0), 0);
+        assert_eq!(cold_backoff_skips(1), 1);
+        assert_eq!(cold_backoff_skips(2), 3);
+        assert_eq!(cold_backoff_skips(3), 7);
+        assert_eq!(cold_backoff_skips(4), 15);
+        assert_eq!(cold_backoff_skips(9), 15);
+    }
+
+    #[test]
+    fn merge_runs_emits_only_changed_dword_ranges() {
+        let mut title = vec![0u8; 32];
+        let mut ours = vec![0u8; 32];
+        title[4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        title[8..12].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+        title[24..28].copy_from_slice(&0x99AA_BBCCu32.to_le_bytes());
+
+        let mut runs = Vec::new();
+        let changed = merge_runs(&title, &mut ours, false, 0x10000, &mut runs);
+        assert_eq!(changed, 3);
+        assert_eq!(ours, title);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].0, 0x10004);
+        assert_eq!(runs[0].1.len(), 8);
+        assert_eq!(runs[1].0, 0x10018);
+        assert_eq!(runs[1].1.len(), 4);
     }
 }
