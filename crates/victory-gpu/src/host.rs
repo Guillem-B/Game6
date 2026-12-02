@@ -589,8 +589,9 @@ fn sweep() {
                 .map(|p| p.1 >> 20)
                 .unwrap_or(0);
             let snapshot_pool = send::spare_bytes() >> 20;
+            let (prelude_pool_ready, prelude_pool_inflight) = preludes::stats();
             tracing::info!(
-                "shared breakdown (MB): shadow_buffers_shared={}, card_staging={}, loose_windows={}, texture_staging_pool={}, scratch_spare={}, upload_pool={}, snapshot_pool={}",
+                "shared breakdown (MB): shadow_buffers_shared={}, card_staging={}, loose_windows={}, texture_staging_pool={}, scratch_spare={}, upload_pool={}, snapshot_pool={}, prelude_pool_ready={}, prelude_pool_inflight={}",
                 shadow_buffers_shared >> 20,
                 card_staging >> 20,
                 loose_windows >> 20,
@@ -598,6 +599,8 @@ fn sweep() {
                 scratch_spare,
                 upload_pool,
                 snapshot_pool,
+                prelude_pool_ready,
+                prelude_pool_inflight,
             );
         }
     }
@@ -4207,6 +4210,7 @@ mod card_steps;
 pub(crate) mod indirects;
 mod panel;
 mod place;
+mod preludes;
 pub(crate) mod rec;
 mod send;
 mod upq;
@@ -4587,7 +4591,7 @@ impl Host {
                 &allocator,
                 None,
             )?;
-            let prelude = Mutex::new(if !lazy_prelude() {
+            let prelude = Mutex::new(if !preludes::enabled() && !lazy_prelude() {
                 self.make_prelude()
             } else {
                 None
@@ -6265,12 +6269,13 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
         }
         prof_mark(2);
         stage.next("submit: the lists' steps");
+        let mut pooled_preludes: Vec<Prelude> = Vec::new();
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             prof_mark(3);
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
+            if let Some(prelude) = list.prelude(self, &uploads, &mut pooled_preludes) {
                 if prof_on {
                     SUBMIT_PROF[11].fetch_add(1, Ordering::Relaxed);
                 }
@@ -6387,6 +6392,7 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            preludes::release(*submitted, pooled_preludes);
             awake::sent(&self.device);
             prof_mark(10);
             if prof_on {
@@ -6511,6 +6517,7 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
             }
             let _ = (_i, started);
         }
+        preludes::release(*submitted, pooled_preludes);
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
@@ -7339,7 +7346,12 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    fn prelude(
+        &self,
+        host: &Host,
+        uploads: &[(crate::texture::PreludeUpload, bool)],
+        pooled: &mut Vec<Prelude>,
+    ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7442,44 +7454,60 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
+        let record_into = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList| {
+            // SAFETY: the prelude is not executing (in pooled mode, fence-gated
+            // by `completed_fence >= alloc_fence`; in legacy mode, waited for);
+            // the textures are live.
+            let recorded = unsafe {
+                allocator.Reset().and_then(|()| {
+                    list.Reset(allocator, None)?;
+                    if !aliasing.is_empty() {
+                        list.ResourceBarrier(&aliasing);
+                    }
+                    if !to_copy.is_empty() {
+                        list.ResourceBarrier(&to_copy);
+                    }
+                    for (depth, twin, colour) in &syncs {
+                        record_twin_copy(list, &depth.texture, twin, *colour);
+                    }
+                    for (upload, _) in uploads {
+                        upload.record(self, list);
+                    }
+                    if !barriers.is_empty() {
+                        list.ResourceBarrier(&barriers);
+                    }
+                    list.Close()
+                })
+            };
+            if let Err(e) = recorded {
+                fail(format_args!("a host state prelude did not record ({e})"));
+            }
+            list.cast().ok()
+        };
+        if preludes::enabled() {
+            let Some((allocator, list)) = preludes::acquire(|| {
+                // SAFETY: a plain fence query.
+                unsafe { host.fence.GetCompletedValue() }
+            })
+            .or_else(|| host.make_prelude()) else {
+                fail(format_args!("no host list for a state prelude"));
+            };
+            let cmd = record_into(&allocator, &list);
+            pooled.push((allocator, list));
+            return cmd;
+        }
         let mut guard = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = PRELUDE_POOL
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .pop()
-                .or_else(|| host().and_then(|h| h.make_prelude()));
+                .or_else(|| host.make_prelude());
         }
         let Some((allocator, list)) = guard.as_ref() else {
             fail(format_args!("no host list for a state prelude"));
         };
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
-        let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                for (upload, _) in uploads {
-                    upload.record(self, list);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                list.Close()
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
-        }
-        list.cast().ok()
+        record_into(allocator, list)
     }
 
     /// Notes what the command about to be recorded does, as a marker
