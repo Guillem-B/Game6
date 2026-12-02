@@ -54,6 +54,78 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+/// Whether strictly GPU-only allocations skip write-watch registration and CPU
+/// backing mirrors (`VICTORY_GPU_ONLY_NO_WATCH=0` disables for A/B/rollback).
+pub(crate) fn gpu_only_no_watch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_ONLY_NO_WATCH").is_none_or(|v| v != "0"))
+}
+
+/// Address ranges `[start, end)` marked as strictly GPU-only (no CPU mirror,
+/// no write watch). Checked by CPU-side read/write-watch paths to loud-fail on
+/// any false positive.
+static GPU_ONLY: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+static HAS_GPU_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks `[at, at + len)` as strictly GPU-only.
+pub(crate) fn mark_gpu_only(at: usize, len: usize) {
+    if len == 0 || !gpu_only_no_watch() {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let mut ranges = GPU_ONLY.write().unwrap_or_else(|e| e.into_inner());
+    ranges.push((at, end));
+    HAS_GPU_ONLY.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Removes GPU-only tracking for `[at, at + len)` (or any range starting at
+/// `at` when `len == 0`).
+pub(crate) fn unmark_gpu_only(at: usize, len: usize) {
+    if !HAS_GPU_ONLY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut ranges = GPU_ONLY.write().unwrap_or_else(|e| e.into_inner());
+    if len == 0 {
+        ranges.retain(|&(start, end)| !(start <= at && at < end));
+    } else {
+        let end = at.saturating_add(len);
+        ranges.retain(|&(s, e)| e <= at || s >= end);
+    }
+    if ranges.is_empty() {
+        HAS_GPU_ONLY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether `[at, at + len)` overlaps any range marked as strictly GPU-only.
+pub(crate) fn is_gpu_only(at: usize, len: usize) -> bool {
+    if len == 0 || !HAS_GPU_ONLY.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let end = at.saturating_add(len);
+    let ranges = GPU_ONLY.read().unwrap_or_else(|e| e.into_inner());
+    ranges.iter().any(|&(s, e)| s < end && at < e)
+}
+
+/// Loud-fail if a CPU path attempts to read or watch a region marked as
+/// strictly GPU-only, catching false positives immediately without silent
+/// corruption.
+pub(crate) fn assert_not_gpu_only(at: usize, len: usize, context: &str) {
+    if is_gpu_only(at, len) {
+        let end = at.saturating_add(len);
+        tracing::error!(
+            at = format_args!("{at:#x}"),
+            end = format_args!("{end:#x}"),
+            len,
+            context,
+            "CPU path attempted to access strictly GPU-only memory (set VICTORY_GPU_ONLY_NO_WATCH=0 to disable)"
+        );
+        panic!(
+            "CPU path ({context}) attempted to access strictly GPU-only memory [{at:#x}..{end:#x}); \
+             set VICTORY_GPU_ONLY_NO_WATCH=0 to disable"
+        );
+    }
+}
+
 impl Shard {
     const fn new() -> Shard {
         Shard { written: BTreeMap::new(), parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()) }
@@ -156,6 +228,9 @@ impl Notes {
         }
         let began = std::time::Instant::now();
         let s = self.0[shard].read().unwrap_or_else(|e| e.into_inner());
+        if crate::host::submit_profile_on() {
+            crate::host::add_watch_lock_ns(0, began.elapsed().as_nanos() as u64);
+        }
         port7_waited(P7_PART_WAITS, began);
         s
     }
@@ -215,6 +290,9 @@ impl Notes {
                     Err(_) => {
                         let began = std::time::Instant::now();
                         let g = lock.write().unwrap_or_else(|e| e.into_inner());
+                        if crate::host::submit_profile_on() {
+                            crate::host::add_watch_lock_ns(0, began.elapsed().as_nanos() as u64);
+                        }
                         port7_waited(P7_PART_WAITS, began);
                         g
                     }
@@ -403,6 +481,9 @@ fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
     }
     let began = std::time::Instant::now();
     let j = waited(1, || JOURNAL.read().unwrap_or_else(|e| e.into_inner()));
+    if crate::host::submit_profile_on() {
+        crate::host::add_watch_lock_ns(0, began.elapsed().as_nanos() as u64);
+    }
     port7_waited(P7_READ_WAITS, began);
     j
 }
@@ -414,6 +495,9 @@ fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
     }
     let began = std::time::Instant::now();
     let j = waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()));
+    if crate::host::submit_profile_on() {
+        crate::host::add_watch_lock_ns(0, began.elapsed().as_nanos() as u64);
+    }
     port7_waited(P7_ALONE_WAITS, began);
     j
 }
@@ -590,6 +674,7 @@ impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         if held.iter().any(|&(a, b)| a < last && first < b) {
+            let prof_began = crate::host::submit_profile_on().then(std::time::Instant::now);
             held = waited(0, || {
                 let mut held = held;
                 while held.iter().any(|&(a, b)| a < last && first < b) {
@@ -597,6 +682,9 @@ impl Asking {
                 }
                 held
             });
+            if let Some(began) = prof_began {
+                crate::host::add_watch_lock_ns(2, began.elapsed().as_nanos() as u64);
+            }
         }
         held.push((first, last));
         Asking(first, last)
@@ -1057,6 +1145,95 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     spent.end();
 }
 
+struct AskOnceWorkerState {
+    job: Option<std::sync::Arc<[(usize, usize)]>>,
+    submitted_gen: u64,
+    completed_gen: u64,
+}
+
+struct AskOnceWorker {
+    state: Mutex<AskOnceWorkerState>,
+    cvar: Condvar,
+}
+
+fn ask_once_worker() -> &'static std::sync::Arc<AskOnceWorker> {
+    static WORKER: std::sync::OnceLock<std::sync::Arc<AskOnceWorker>> = std::sync::OnceLock::new();
+    WORKER.get_or_init(|| {
+        let worker = std::sync::Arc::new(AskOnceWorker {
+            state: Mutex::new(AskOnceWorkerState {
+                job: None,
+                submitted_gen: 0,
+                completed_gen: 0,
+            }),
+            cvar: Condvar::new(),
+        });
+        let w = std::sync::Arc::clone(&worker);
+        let _ = std::thread::Builder::new()
+            .name("victory-ask-once".into())
+            .spawn(move || {
+                loop {
+                    let (ranges, ticket) = {
+                        let mut s = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while s.job.is_none() {
+                            s = w.cvar.wait(s).unwrap_or_else(|e| e.into_inner());
+                        }
+                        (s.job.take().unwrap(), s.submitted_gen)
+                    };
+                    ask_once(&ranges);
+                    let mut s = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                    s.completed_gen = ticket;
+                    w.cvar.notify_all();
+                }
+            });
+        worker
+    })
+}
+
+/// Handle for an in-flight [`ask_once`] running on the reusable worker thread
+/// (`VICTORY_ASK_FIRST`). Dropping it without calling [`AskOncePending::wait`]
+/// still waits so the background asking never outlives the submission.
+pub(crate) struct AskOncePending {
+    ticket: u64,
+    waited: bool,
+}
+
+impl AskOncePending {
+    /// Blocks until the background [`ask_once`] has finished.
+    pub(crate) fn wait(mut self) {
+        self.wait_inner();
+    }
+
+    fn wait_inner(&mut self) {
+        if self.waited {
+            return;
+        }
+        self.waited = true;
+        let w = ask_once_worker();
+        let mut s = w.state.lock().unwrap_or_else(|e| e.into_inner());
+        while s.completed_gen < self.ticket {
+            s = w.cvar.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for AskOncePending {
+    fn drop(&mut self) {
+        self.wait_inner();
+    }
+}
+
+/// Dispatches [`ask_once`] onto the reusable `"victory-ask-once"` worker
+/// thread so it can overlap with card planning and flight checks during submit.
+pub(crate) fn ask_once_begin(ranges: std::sync::Arc<[(usize, usize)]>) -> AskOncePending {
+    let w = ask_once_worker();
+    let mut s = w.state.lock().unwrap_or_else(|e| e.into_inner());
+    s.submitted_gen += 1;
+    let ticket = s.submitted_gen;
+    s.job = Some(ranges);
+    w.cvar.notify_all();
+    AskOncePending { ticket, waited: false }
+}
+
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)], held: bool) {
@@ -1269,6 +1446,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    assert_not_gpu_only(start, end.saturating_sub(start), "watch::writes");
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -2487,7 +2665,12 @@ fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
     if let Ok(g) = GUARDS.try_write() {
         return g;
     }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+    let prof_began = crate::host::submit_profile_on().then(std::time::Instant::now);
+    let g = waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()));
+    if let Some(began) = prof_began {
+        crate::host::add_watch_lock_ns(1, began.elapsed().as_nanos() as u64);
+    }
+    g
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
@@ -2496,7 +2679,12 @@ fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
     if let Ok(g) = GUARDS.try_read() {
         return g;
     }
-    waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
+    let prof_began = crate::host::submit_profile_on().then(std::time::Instant::now);
+    let g = waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()));
+    if let Some(began) = prof_began {
+        crate::host::add_watch_lock_ns(1, began.elapsed().as_nanos() as u64);
+    }
+    g
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -3247,7 +3435,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
         g.clean.remove(block);
         PUBLISHED.clear(block);
     }
-    for &block in blocks {
+    let unguard_one = |block: usize| {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
@@ -3260,6 +3448,45 @@ fn unguard(g: &Guards, blocks: &[usize]) {
             }
         }
         PROTECTED.clear(block);
+    };
+    if map_once() && blocks.len() > 1 {
+        let mut i = 0;
+        while i < blocks.len() {
+            let start = blocks[i];
+            let mut k = i + 1;
+            while k < blocks.len() && blocks[k] == blocks[k - 1] + 1 {
+                k += 1;
+            }
+            let count = k - i;
+            if count > 1 {
+                let mut old = 0;
+                // SAFETY: contiguous blocks we made read-only; falls back per-block on error.
+                let ok = unsafe {
+                    VirtualProtect((start * BLOCK) as *const _, count * BLOCK, PAGE_READWRITE, &mut old) != 0
+                };
+                if ok && matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+                    for &block in &blocks[i..k] {
+                        PROTECTED.clear(block);
+                    }
+                    i = k;
+                    continue;
+                }
+                if ok {
+                    // Restore unexpected protection on the first block and fall back per-block.
+                    unsafe {
+                        VirtualProtect((start * BLOCK) as *const _, count * BLOCK, old, &mut old);
+                    }
+                }
+            }
+            for &block in &blocks[i..k] {
+                unguard_one(block);
+            }
+            i = k;
+        }
+    } else {
+        for &block in blocks {
+            unguard_one(block);
+        }
     }
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
@@ -3272,6 +3499,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    assert_not_gpu_only(at, len, "watch::writing");
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3299,6 +3527,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    assert_not_gpu_only(at, len, "watch::kernel_writing");
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
@@ -3383,6 +3612,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    assert_not_gpu_only(at, len, "watch::title_memory_written");
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -3427,7 +3657,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // since that look, relying on those that are opened here. And all
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
-    let g = guards();
+    let g = guards_for_remapping();
     let blocks: Vec<usize> =
         ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
     #[cfg(feature = "diagnostics")]
@@ -3445,7 +3675,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     if others.is_empty() {
         return;
     }
-    let mut g = guards();
+    let mut g = guards_for_remapping();
     // (The view itself too: the part that stays is read-only until then. And
     // all of them told as written before the first is writable.)
     for &other in &others {
@@ -3477,14 +3707,88 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 /// does.
 static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// Whether page-mapping acquires locks once per [`Remapping`] scope, batches
+/// texture-pass remapped notes, and coalesces contiguous unmapped ranges
+/// (`VICTORY_MAP_ONCE=0` to disable for A/B).
+pub(crate) fn map_once() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_MAP_ONCE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_ONCE").is_none_or(|v| v != "0"))
+}
+
+enum GuardsAccess {
+    Held(*mut Guards),
+    Owned(std::sync::RwLockWriteGuard<'static, Guards>),
+}
+
+impl std::ops::Deref for GuardsAccess {
+    type Target = Guards;
+    fn deref(&self) -> &Guards {
+        match self {
+            // SAFETY: pointer is set by `Remapping` on this thread while it holds
+            // the `GUARDS` write lock, and cleared in `Remapping::drop`.
+            GuardsAccess::Held(p) => unsafe { &**p },
+            GuardsAccess::Owned(g) => g,
+        }
+    }
+}
+
+impl std::ops::DerefMut for GuardsAccess {
+    fn deref_mut(&mut self) -> &mut Guards {
+        match self {
+            // SAFETY: exclusive access on this thread while `Remapping` holds
+            // the `GUARDS` write lock; callers do not re-enter `guards_for_remapping`.
+            GuardsAccess::Held(p) => unsafe { &mut **p },
+            GuardsAccess::Owned(g) => g,
+        }
+    }
+}
+
+fn guards_for_remapping() -> GuardsAccess {
+    let p = REMAPPING_GUARDS.get();
+    if !p.is_null() {
+        GuardsAccess::Held(p)
+    } else {
+        GuardsAccess::Owned(guards())
+    }
+}
+
+fn flush_remapping_unmapped() {
+    let ranges = REMAPPING_UNMAPPED.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    for (start, end) in ranges {
+        let len = end.saturating_sub(start);
+        if len == 0 {
+            continue;
+        }
+        crate::texback::remapped(start, len);
+        crate::descriptor::host::remapped(start, len);
+        crate::inplace::views_gone(start, len);
+        crate::inplace::title_memory_freeing(start, len);
+    }
+}
+
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub struct Remapping {
+    #[allow(dead_code)]
+    _mapping: std::sync::RwLockWriteGuard<'static, ()>,
+    guards: Option<std::sync::RwLockWriteGuard<'static, Guards>>,
+}
 
 impl Drop for Remapping {
     fn drop(&mut self) {
-        // The change is done: what is there now may be guarded.
-        if CHANGING.replace((false, false)).1 {
+        flush_remapping_unmapped();
+        let had_changing = CHANGING.replace((false, false)).1;
+        if let Some(g) = self.guards.as_mut() {
+            if had_changing {
+                g.changing.clear();
+            }
+            REMAPPING_GUARDS.set(std::ptr::null_mut());
+            crate::descriptor::host::remapped_flush();
+        } else if had_changing {
             guards().changing.clear();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3499,6 +3803,12 @@ thread_local! {
     /// This thread holds [`Remapping`]; and put blocks in
     /// [`Guards::changing`].
     static CHANGING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// Pointer to the `Guards` write guard held by [`Remapping`] on this thread
+    /// under [`map_once`].
+    static REMAPPING_GUARDS: std::cell::Cell<*mut Guards> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+    /// Coalesced `(start, end)` ranges accumulated by [`title_memory_unmapping`]
+    /// during [`Remapping`] under [`map_once`].
+    static REMAPPING_UNMAPPED: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// For [`again_after_change`]: to be asked before what may fail.
@@ -3639,7 +3949,14 @@ pub fn title_memory_remapping() -> Remapping {
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping(changing)
+    if map_once() {
+        let mut g = guards();
+        REMAPPING_GUARDS.set(&mut *g as *mut Guards);
+        crate::descriptor::host::remapped_begin();
+        Remapping { _mapping: changing, guards: Some(g) }
+    } else {
+        Remapping { _mapping: changing, guards: None }
+    }
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
@@ -3675,6 +3992,9 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    if !REMAPPING_GUARDS.get().is_null() {
+        flush_remapping_unmapped();
+    }
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3685,18 +4005,40 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
-    crate::texback::remapped(at, len);
-    forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    let mut g = title_memory_changed(at, len);
+    let end = at.saturating_add(len);
+    let range = at / BLOCK..end.div_ceil(BLOCK);
+    forget_views(range.start, range.end);
+    let mut g = if map_once() && !REMAPPING_GUARDS.get().is_null() {
+        if len != 0 {
+            REMAPPING_UNMAPPED.with(|cell| {
+                let mut ranges = cell.borrow_mut();
+                if let Some(last) = ranges.last_mut()
+                    && at <= last.1
+                    && end >= last.0
+                {
+                    last.0 = last.0.min(at);
+                    last.1 = last.1.max(end);
+                } else {
+                    ranges.push((at, end));
+                }
+            });
+        }
+        let mut g = guards_for_remapping();
+        clear_changed_blocks(&mut g, range.clone());
+        g
+    } else {
+        crate::texback::remapped(at, len);
+        title_memory_changed(at, len)
+    };
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
-        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        let (first, last) = (range.start, range.end);
         match g.changing.last_mut() {
             Some(before) if before.1 == first => before.1 = last,
             _ => g.changing.push((first, last)),
         }
     }
-    let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    let blocks: Vec<usize> = g.protected.range(range).collect();
     for block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
@@ -3710,6 +4052,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    unmark_gpu_only(at, len);
     crate::shadow::write_combined_freed(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -3777,18 +4120,7 @@ fn forget_views(first: usize, last: usize) {
     }
 }
 
-/// Tells what keeps track of what title memory shows; the guards, with no
-/// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
-    // A placed texture there arrives, goes or changes with no descriptor
-    // written.
-    crate::descriptor::host::remapped(at, len);
-    // The views the runtime told us of there are no longer what it shows.
-    crate::inplace::views_gone(at, len);
-    // And nothing stays in place over it.
-    crate::inplace::title_memory_freeing(at, len);
-    let mut g = guards();
-    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+fn clear_changed_blocks(g: &mut Guards, range: std::ops::Range<usize>) {
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
@@ -3804,6 +4136,21 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     for block in aliased {
         g.aliased.remove(block);
     }
+}
+
+/// Tells what keeps track of what title memory shows; the guards, with no
+/// block of the range known unmapped.
+fn title_memory_changed(at: usize, len: usize) -> GuardsAccess {
+    // A placed texture there arrives, goes or changes with no descriptor
+    // written.
+    crate::descriptor::host::remapped(at, len);
+    // The views the runtime told us of there are no longer what it shows.
+    crate::inplace::views_gone(at, len);
+    // And nothing stays in place over it.
+    crate::inplace::title_memory_freeing(at, len);
+    let mut g = guards_for_remapping();
+    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    clear_changed_blocks(&mut g, range);
     g
 }
 

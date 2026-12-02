@@ -25,10 +25,35 @@ pub(crate) struct Desc {
     nodes: u32,
 }
 
+/// Whether real GPU occlusion queries are enabled (`VICTORY_OCCLUSION_QUERIES=1`;
+/// off by default until stall validation).
+pub(crate) fn occlusion_queries_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_OCCLUSION_QUERIES").is_some_and(|v| v == "1")
+    })
+}
+
 #[repr(C)]
 struct Heap {
     object: Object,
     desc: Desc,
+    #[cfg(windows)]
+    host: Option<windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap>,
+}
+
+/// Returns the host `ID3D12QueryHeap` and its slot count for an occlusion
+/// query heap when `VICTORY_OCCLUSION_QUERIES=1` is active.
+#[cfg(windows)]
+pub(crate) fn host_heap(
+    this: This,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap, u32)> {
+    if this.is_null() || !occlusion_queries_on() {
+        return None;
+    }
+    // SAFETY: the title passes one of our query heaps.
+    let heap = unsafe { &*this.cast::<Heap>() };
+    heap.host.clone().map(|h| (h, heap.desc.count))
 }
 
 /// Device method.
@@ -43,9 +68,30 @@ pub(crate) extern "system" fn create(
         return E_INVALIDARG;
     };
     tracing::debug!(?desc, "query heap");
+    #[cfg(windows)]
+    let host = if occlusion_queries_on() && desc.kind == 0 && desc.count > 0 {
+        crate::host::host().and_then(|h| {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_OCCLUSION, ID3D12QueryHeap,
+            };
+            let hd = D3D12_QUERY_HEAP_DESC {
+                Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION,
+                Count: desc.count,
+                NodeMask: 0,
+            };
+            let mut out_heap: Option<ID3D12QueryHeap> = None;
+            // SAFETY: valid device and initialized query heap desc.
+            unsafe { h.device.CreateQueryHeap(&hd, &mut out_heap) }.ok()?;
+            out_heap
+        })
+    } else {
+        None
+    };
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
+        #[cfg(windows)]
+        host,
     });
     object::hand_out(QUERY_HEAP, heap, iid, &HEAP_IIDS, out)
 }

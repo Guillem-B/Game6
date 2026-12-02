@@ -831,6 +831,9 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// Reads a resolved 64-bit GPU query result from a mapped host readback
+    /// buffer kept alive by the command list until after the submission lands.
+    QueryResult(usize),
 }
 
 impl Written {
@@ -847,6 +850,12 @@ impl Written {
                 as_loaded(now, at as usize, gpu_load())
             }
             Written::SystemTimestamp => system_timestamp(),
+            Written::QueryResult(src) => {
+                // SAFETY: `src` points to an 8-byte slot in a mapped host buffer
+                // populated by `ResolveQueryData` on the completed submission and
+                // kept alive by the command list until after deferred writes run.
+                unsafe { (src as *const u64).read_unaligned() }
+            }
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);

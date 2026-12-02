@@ -176,7 +176,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    let mut t = texture::Texture::new(&TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -186,7 +186,15 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
+    .ok()?;
+    let pipe_config = match crate::console::current() {
+        crate::console::Console::SeriesX => texture::RenderPipeConfig::Pipes32Packers8,
+        crate::console::Console::SeriesS => texture::RenderPipeConfig::Pipes8Packers4,
+    };
+    for plane in &mut t.planes {
+        plane.layout.configure_render_xor(pipe_config);
+    }
+    Some(t)
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -741,13 +749,15 @@ fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32,
     };
     let mip = index % mips;
     let plane = index / mips / slices;
-    let depth_stencil = matches!(desc.format, 19..=22 | 44..=47);
+    let depth_stencil_32 = matches!(desc.format, 19..=22 | 44..=47);
+    let depth_stencil_16 = matches!(desc.format, 118..=120);
     // Each plane contains all the mip levels and array slices. Depth and
     // stencil copies use separate formats and 512-byte row alignment.
-    let (format, pitch_alignment) = match (depth_stencil, plane) {
-        (true, 0) => (39, 512), // DXGI_FORMAT_R32_TYPELESS
-        (true, 1) => (60, 512), // DXGI_FORMAT_R8_TYPELESS
-        (false, 0) => (desc.format, PITCH),
+    let (format, pitch_alignment) = match (depth_stencil_32, depth_stencil_16, plane) {
+        (true, false, 0) => (39, 512), // DXGI_FORMAT_R32_TYPELESS
+        (false, true, 0) => (53, 512), // DXGI_FORMAT_R16_TYPELESS
+        (true, false, 1) | (false, true, 1) => (60, 512), // DXGI_FORMAT_R8_TYPELESS
+        (false, false, 0) => (desc.format, PITCH),
         _ => return None,
     };
     let (element, block) = element(format)?;
@@ -936,13 +946,17 @@ fn place<'a>(
     total
 }
 
-/// Zeroed host memory standing in for GPU memory.
+/// Zeroed host memory standing in for GPU memory (or a no-commit virtual
+/// address reservation when `gpu_only` is true).
 pub(crate) struct Memory {
     ptr: NonNull<u8>,
     layout: Layout,
     /// Set when the memory came from the title's allocator, with these
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
+    /// True when reserved with `MEM_RESERVE` + `PAGE_NOACCESS` (no CPU mirror,
+    /// no write watch) for strictly GPU-only resources/heaps.
+    gpu_only: bool,
 }
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
@@ -1002,12 +1016,31 @@ fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
     GRAPHICS_ALLOCATOR | pages << 14 | alignment << 24 | memory << 29
 }
 
+/// Whether `heap` denies CPU access (`D3D12_HEAP_TYPE_DEFAULT` or
+/// `D3D12_HEAP_TYPE_CUSTOM` with `D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE`).
+fn is_gpu_only_heap(heap: &HeapProperties) -> bool {
+    const DEFAULT_HEAP: u32 = 1;
+    const CUSTOM_HEAP: u32 = 4;
+    const CPU_NOT_AVAILABLE: u32 = 1;
+    heap.kind == DEFAULT_HEAP
+        || (heap.kind == CUSTOM_HEAP && heap.cpu_pages == CPU_NOT_AVAILABLE)
+}
+
 impl Memory {
     /// A committed resource's memory: from the title's allocator if the
-    /// runtime named one, else our own; zeroed either way.
-    fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
+    /// runtime named one, else our own (or a no-commit virtual reservation
+    /// when `gpu_only` is true); zeroed when CPU-backed.
+    fn for_resource(
+        info: AllocationInfo,
+        heap_kind: u32,
+        gpu_only: bool,
+    ) -> Result<Memory, HRESULT> {
         let Some(&(alloc, _)) = ALLOCATOR.get() else {
-            return Memory::new(info);
+            return if gpu_only {
+                Memory::gpu_only(info)
+            } else {
+                Memory::new(info)
+            };
         };
         let layout = Layout::from_size_align(info.size as usize, info.alignment as usize)
             .map_err(|_| E_INVALIDARG)?;
@@ -1020,7 +1053,42 @@ impl Memory {
             ptr,
             layout,
             attributes: Some(attributes),
+            gpu_only: false,
         })
+    }
+
+    /// Reserves virtual address space with `PAGE_NOACCESS` and no physical
+    /// commit or write watch for strictly GPU-only allocations. Falls back to
+    /// [`Memory::new`] when `VICTORY_GPU_ONLY_NO_WATCH=0` or on non-Windows.
+    fn gpu_only(info: AllocationInfo) -> Result<Memory, HRESULT> {
+        #[cfg(windows)]
+        if crate::watch::gpu_only_no_watch() {
+            use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+            let layout = usize::try_from(info.size)
+                .ok()
+                .zip(usize::try_from(info.alignment).ok())
+                .filter(|&(size, _)| size > 0)
+                .and_then(|(size, align)| Layout::from_size_align(size, align).ok())
+                .ok_or(E_INVALIDARG)?;
+            // SAFETY: reserving address space only, no commit or write watch.
+            let raw = unsafe {
+                VirtualAlloc(std::ptr::null(), layout.size(), MEM_RESERVE, PAGE_NOACCESS)
+            };
+            let ptr = NonNull::new(raw.cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
+            crate::watch::mark_gpu_only(ptr.as_ptr() as usize, layout.size());
+            tracing::debug!(
+                size = layout.size(),
+                at = ?ptr,
+                "GPU-only virtual reservation (no CPU mirror, no write watch)"
+            );
+            return Ok(Memory {
+                ptr,
+                layout,
+                attributes: None,
+                gpu_only: true,
+            });
+        }
+        Memory::new(info)
     }
 
     /// `size` zeroed bytes aligned to `alignment` (a power of two).
@@ -1051,12 +1119,21 @@ impl Memory {
             ptr,
             layout,
             attributes: None,
+            gpu_only: false,
         })
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.gpu_only {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            crate::watch::unmark_gpu_only(self.ptr.as_ptr() as usize, self.layout.size());
+            // SAFETY: reserved via `VirtualAlloc(..., MEM_RESERVE, PAGE_NOACCESS)`.
+            unsafe { VirtualFree(self.ptr.as_ptr().cast(), 0, MEM_RELEASE) };
+            return;
+        }
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
             // SAFETY: allocated in `new` with this layout.
@@ -1095,7 +1172,15 @@ pub(crate) extern "system" fn create_heap(
         size: desc.size,
         alignment: desc.alignment.max(KIB_64),
     };
-    let memory = match Memory::new(info) {
+    // D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES (DENY_BUFFERS | DENY_NON_RT_DS_TEXTURES = 0x84):
+    // strictly GPU-only render-target/depth-stencil heap.
+    const ALLOW_ONLY_RT_DS: u32 = 0x84;
+    let gpu_only = is_gpu_only_heap(&desc.properties) && desc.flags & ALLOW_ONLY_RT_DS == ALLOW_ONLY_RT_DS;
+    let memory = match if gpu_only {
+        Memory::gpu_only(info)
+    } else {
+        Memory::new(info)
+    } {
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
@@ -1193,6 +1278,8 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Whether `texture` was carved from a shared pool block (`crate::pool::texture`).
+    pub(crate) pooled: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1594,15 +1681,27 @@ pub(crate) fn title_fills(this: This) -> bool {
 
 /// Whether `this` is a texture whose host copy is not made yet (and may
 /// still be): a descriptor slot written with a view of it waits
-/// (`crate::descriptor::make_waiting`).
+/// (`crate::descriptor::make_waiting`). Small unordered-access textures (such
+/// as terrain page tables) do not wait and get their host copy on view
+/// creation.
 #[cfg(windows)]
 pub(crate) fn host_waits(this: This) -> bool {
+    const UNORDERED: u32 = 4;
+    const SMALL_UAV_BYTES: u64 = 4 << 20;
     if this.is_null() || !lazy() {
         return false;
     }
     let r = resource(this);
-    r.desc.dimension != BUFFER
-        && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
+    if r.desc.dimension == BUFFER {
+        return false;
+    }
+    if r.desc.flags & UNORDERED != 0
+        && r.desc.flags & 2 == 0
+        && footprint(&r.desc).is_some_and(|f| f.size <= SMALL_UAV_BYTES)
+    {
+        return false;
+    }
+    !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
@@ -1645,13 +1744,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
             // (`crate::texture` `staging`).
-            let readable = texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
+            let readable = texture_layout(&r.desc)
+                .is_some_and(|t| t.planes.iter().all(|p| !p.layout.desc.swizzle.xor()));
             let partly = readable
                 && bytes >= crate::tiles::floor()
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true).map(|(t, _)| t) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1683,10 +1783,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let texture = match texture {
-            Some(texture) => Some(texture),
+            Some(texture) => Some((texture, false)),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
-        let Some(texture) = texture else {
+        let Some((texture, pooled)) = texture else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1707,6 +1807,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
         };
+        host.pooled = pooled;
         host.base = base;
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -1785,6 +1886,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if let Some(limit) = limit {
         return filled < limit;
     }
+    if crate::residency::vram_capped(memory) {
+        return false;
+    }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
         return true;
@@ -1795,8 +1899,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
+            let effective_budget = crate::residency::vram_effective_budget(budget);
             used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+                < effective_budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -2221,7 +2326,14 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
-    if crate::residency::pressured() || crate::residency::limited_host_ram() {
+    let orphan_ms = if crate::residency::pressured() || crate::residency::limited_host_ram() {
+        Some(2_000)
+    } else if crate::pool::reclaim_on() && crate::shadow::card_window_idle_ms() > 0 {
+        Some(5_000)
+    } else {
+        None
+    };
+    if let Some(orphan_ms) = orphan_ms {
         const UNMAPPED_PART: usize = 1024;
         static UNMAPPED_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let unmapped_from = UNMAPPED_FROM.load(Relaxed);
@@ -2236,13 +2348,13 @@ pub(crate) fn let_go_idle() {
             }
             checked += 1;
             if !crate::texture::host_wrote(at)
-                && crate::host::long_ago(used, 2_000, IDLE_FRAMES)
+                && crate::host::long_ago(used, orphan_ms, IDLE_FRAMES)
                 && !crate::texture::committed(r.data().cast_const(), 1)
             {
                 let gone = {
                     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
                     let idle = made.as_ref().is_some_and(|(host, _)| {
-                        crate::host::long_ago(r.host.used.load(Relaxed), 2_000, IDLE_FRAMES)
+                        crate::host::long_ago(r.host.used.load(Relaxed), orphan_ms, IDLE_FRAMES)
                             && std::sync::Arc::strong_count(host) == 1
                             && crate::host::references(&host.texture) == 1
                     });
@@ -2451,6 +2563,7 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
+            pooled: false,
         }
     }
 
@@ -2478,6 +2591,7 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
+            pooled: false,
         }
     }
 }
@@ -2550,6 +2664,19 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
+/// Maps a title subresource index of `this` to the subresource index on its
+/// host copy, accounting for `HostTexture::base` (placed textures whose host
+/// copy omits larger mip levels). Returns `None` if `this` has no host copy
+/// or if the title subresource lies in the omitted levels (`< base`).
+#[cfg(windows)]
+pub(crate) fn host_subresource(this: This, subresource: u32) -> Option<u32> {
+    let copy = host_copy(this)?;
+    if copy.base == 0 {
+        return Some(subresource);
+    }
+    subresource.checked_sub(copy.base)
+}
+
 /// A title texture's host copy if it is made; not made here.
 #[cfg(windows)]
 pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
@@ -2566,7 +2693,7 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     host_texture_as(desc, state, clear, false)
 }
 
@@ -2578,7 +2705,7 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -2638,7 +2765,8 @@ fn host_texture_as(
     if fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
-        && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+        && texture_layout(desc)
+            .is_some_and(|t| t.planes.iter().all(|p| !p.layout.desc.swizzle.xor()))
         // SAFETY: the description has the host layout, as below.
         && let Some(t) = unsafe {
             crate::pool::texture(
@@ -2651,7 +2779,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some(t);
+        return Some((t, true));
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -2703,7 +2831,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture
+    texture.map(|t| (t, false))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -2780,6 +2908,10 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
         return None;
     }
     let r = resource(this);
+    #[cfg(windows)]
+    if r.desc.dimension != BUFFER && r.is_gpu_only() {
+        crate::watch::assert_not_gpu_only(r.data() as usize, 1, "resource::texture_memory");
+    }
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
@@ -2793,6 +2925,15 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
 }
 
 impl Resource {
+    fn is_gpu_only(&self) -> bool {
+        match self.backing {
+            Backing::Committed(ref memory) => memory.gpu_only,
+            // SAFETY: placement checked `heap` is a live `Heap`.
+            Backing::Placed { heap, .. } => unsafe { (*heap.cast::<Heap>()).memory.gpu_only },
+            Backing::Address(_) => false,
+        }
+    }
+
     fn data(&self) -> *mut u8 {
         match self.backing {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
@@ -2957,7 +3098,8 @@ pub(crate) extern "system" fn create_committed(
         heap = heap.kind,
         "committed resource"
     );
-    let memory = match Memory::for_resource(info, heap.kind) {
+    let gpu_only = desc.dimension != BUFFER && !fills(&desc) && is_gpu_only_heap(&heap);
+    let memory = match Memory::for_resource(info, heap.kind, gpu_only) {
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
@@ -3320,9 +3462,14 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    let r = resource(this);
+    #[cfg(windows)]
+    if r.is_gpu_only() {
+        crate::watch::assert_not_gpu_only(r.data() as usize, 1, "resource::map");
+    }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(resource(this).data()) };
+        unsafe { out.write(r.data()) };
     }
     S_OK
 }

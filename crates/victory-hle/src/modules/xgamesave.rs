@@ -19,10 +19,11 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -71,8 +72,109 @@ const READABLE: usize = 100;
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+fn saves_mutex() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Acquires [`SAVES`] after flushing any queued asynchronous save writes so
+/// title reads/queries immediately see prior submitted updates.
+fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+    SaveWorker::flush_if_started();
+    saves_mutex()
+}
+
+/// Serializes asynchronous save writes off the title thread in FIFO order.
+struct SaveWorker {
+    state: Mutex<WorkerState>,
+    wake: Condvar,
+}
+
+struct WorkerState {
+    jobs: VecDeque<Box<dyn FnOnce() + Send>>,
+    pending: usize,
+}
+
+static WORKER: OnceLock<SaveWorker> = OnceLock::new();
+
+extern "C" fn flush_on_exit() {
+    SaveWorker::flush_if_started();
+}
+
+impl SaveWorker {
+    fn get() -> &'static Self {
+        WORKER.get_or_init(|| {
+            let worker = SaveWorker {
+                state: Mutex::new(WorkerState {
+                    jobs: VecDeque::new(),
+                    pending: 0,
+                }),
+                wake: Condvar::new(),
+            };
+            unsafe extern "C" {
+                fn atexit(func: extern "C" fn()) -> std::ffi::c_int;
+            }
+            // SAFETY: `flush_on_exit` is a plain C-ABI function with no preconditions.
+            unsafe {
+                atexit(flush_on_exit);
+            }
+            std::thread::Builder::new()
+                .name("victory-gamesave".into())
+                .spawn(|| {
+                    let w = Self::get();
+                    loop {
+                        let job = {
+                            let mut state = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while state.jobs.is_empty() {
+                                state = w.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                            }
+                            state.jobs.pop_front()
+                        };
+                        if let Some(job) = job {
+                            job();
+                            let mut state = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.pending -= 1;
+                            if state.pending == 0 {
+                                w.wake.notify_all();
+                            }
+                        }
+                    }
+                })
+                .expect("spawn gamesave worker");
+            worker
+        })
+    }
+
+    fn flush_if_started() {
+        if let Some(worker) = WORKER.get() {
+            worker.flush();
+        }
+    }
+
+    fn reserve(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending += 1;
+    }
+
+    fn cancel(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending -= 1;
+        if state.pending == 0 {
+            self.wake.notify_all();
+        }
+    }
+
+    fn submit(&self, job: impl FnOnce() + Send + 'static) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.jobs.push_back(Box::new(job));
+        self.wake.notify_all();
+    }
+
+    fn flush(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.pending > 0 {
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -375,6 +477,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -461,7 +564,7 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
+        let _saves = saves_mutex();
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -678,6 +781,7 @@ extern "system" fn initialize_result(
     xasync::result(block, (&raw const INIT).cast(), out)
 }
 extern "system" fn close_provider(_: This, provider: *mut Provider) {
+    SaveWorker::flush_if_started();
     take(provider);
 }
 
@@ -932,8 +1036,34 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let Some(update) = get(update).cloned() else {
+        return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
+    };
+    let result = Arc::new((Mutex::new(None::<HRESULT>), Condvar::new()));
+    let done = result.clone();
+    let waiter = result;
+    let worker = SaveWorker::get();
+    worker.reserve();
+    let hr = xasync::pending_with(block, (&raw const SUBMIT).cast(), move || {
+        let mut guard = waiter.0.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = waiter.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        match guard.unwrap() {
+            hr if hr < 0 => Err(hr),
+            _ => Ok(Vec::new()),
+        }
+    });
+    if hr < 0 {
+        worker.cancel();
+        return hr;
+    }
+    worker.submit(move || {
+        let hr = update.submit();
+        *done.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(hr);
+        done.1.notify_all();
+    });
+    hr
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1488,5 +1618,64 @@ mod tests {
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
+    }
+
+    #[test]
+    fn async_submit_preserves_fifo_order_read_after_write_and_errors() {
+        let this: This = &OBJECT;
+        let saves = tempfile::tempdir().unwrap();
+        let provider = give(Provider::open(saves.path(), Some("scid")).unwrap());
+        let mut container = std::ptr::null_mut();
+        assert_eq!(
+            create_container(this, provider, c"AsyncSlot".as_ptr(), &mut container),
+            S_OK
+        );
+
+        let make_update = |display: &std::ffi::CStr, blob: &std::ffi::CStr, data: &[u8]| {
+            let mut u = std::ptr::null_mut();
+            assert_eq!(create_update(this, container, display.as_ptr(), &mut u), S_OK);
+            assert_eq!(write_blob(this, u, blob.as_ptr(), data.as_ptr(), data.len()), S_OK);
+            u
+        };
+
+        let u1 = make_update(c"first", c"state", b"v1");
+        let u2 = make_update(c"second", c"state", b"v2");
+        let mut b1 = block();
+        let mut b2 = block();
+        assert_eq!(submit_async(this, u1, &mut b1), S_OK);
+        assert_eq!(submit_async(this, u2, &mut b2), S_OK);
+
+        // Reading immediately without waiting on XAsyncGetStatus must flush the
+        // worker and observe the second (last) update in FIFO order.
+        let c_ref = get(container).unwrap();
+        let blobs = read(c_ref, None).unwrap();
+        assert_eq!(blobs, [("state".into(), b"v2".to_vec())]);
+        let v = current_named(&c_ref.dir, &c_ref.name).unwrap().unwrap();
+        assert_eq!(v.display, "second");
+
+        assert_eq!(xasync::XAsyncGetStatus(&mut b1, true), S_OK);
+        assert_eq!(submit_result(this, &mut b1), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b2, true), S_OK);
+        assert_eq!(submit_result(this, &mut b2), S_OK);
+
+        // An update that exceeds MAX_UPDATE across two blobs fails asynchronously
+        // with UPDATE_TOO_BIG and leaves the committed save intact.
+        let half = vec![0xAAu8; (MAX_UPDATE / 2) + 1];
+        let mut u_big = std::ptr::null_mut();
+        assert_eq!(create_update(this, container, c"too_big".as_ptr(), &mut u_big), S_OK);
+        assert_eq!(write_blob(this, u_big, c"b1".as_ptr(), half.as_ptr(), half.len()), S_OK);
+        assert_eq!(write_blob(this, u_big, c"b2".as_ptr(), half.as_ptr(), half.len()), S_OK);
+        let mut b_big = block();
+        assert_eq!(submit_async(this, u_big, &mut b_big), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b_big, true), UPDATE_TOO_BIG);
+        assert_eq!(submit_result(this, &mut b_big), UPDATE_TOO_BIG);
+
+        assert_eq!(read(c_ref, None).unwrap(), [("state".into(), b"v2".to_vec())]);
+
+        close_update(this, u1);
+        close_update(this, u2);
+        close_update(this, u_big);
+        close_container(this, container);
+        close_provider(this, provider);
     }
 }

@@ -143,6 +143,9 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// it out for a copy (the same bytes: the texels are as wide), the written
 /// texture's layout first.
 struct Through {
+    source: usize,
+    from: usize,
+    to: usize,
     buffer: ID3D12Resource,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -184,12 +187,19 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
+    let from_raw = windows::core::Interface::as_raw(from) as usize;
+    let to_raw = windows::core::Interface::as_raw(to) as usize;
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        match map.get(&(placed as usize)) {
-            Some(through) => through.clone(),
+        let cached = map
+            .get(&(placed as usize))
+            .filter(|t| t.source == source as usize && t.from == from_raw && t.to == to_raw)
+            .cloned();
+        match cached {
+            Some(through) => through,
             None => {
+                map.remove(&(placed as usize));
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 // Levels times layers (a volume's slices are one part).
@@ -250,7 +260,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
                     )
                 });
-                tracing::info!(
+                tracing::debug!(
                     view = ?placed,
                     texture = ?source,
                     width = of_from.Width,
@@ -262,6 +272,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 );
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
+                    source: source as usize,
+                    from: from_raw,
+                    to: to_raw,
                     buffer,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
@@ -521,7 +534,12 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    if crate::residency::critical_commit() {
+        idle_ms = idle_ms.min(500);
+    } else if crate::residency::pressured() || crate::residency::vram_capped_lately() {
+        idle_ms = idle_ms.min(1_000);
+    }
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
@@ -636,6 +654,7 @@ pub(crate) fn forget(resource: usize) {
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
+        through.retain(|_, t| t.source != resource);
     }
 }
 

@@ -76,6 +76,16 @@ const GRAPHICS: u64 = 3;
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// Console GPU access protection bits (`PAGE_GRAPHICS_READONLY`..=`PAGE_GRAPHICS_EXECUTE_READWRITE`).
+const GPU_ACCESS_PROTECTION: u32 = 0x1_f000;
+
+/// Whether strictly GPU-only allocations skip `MEM_WRITE_WATCH`
+/// (`VICTORY_GPU_ONLY_NO_WATCH=0` disables for A/B/rollback).
+fn gpu_only_no_watch() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_GPU_ONLY_NO_WATCH").is_none_or(|v| v != "0"));
+    *ON
+}
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -141,12 +151,24 @@ pub extern "system" fn XMemVirtualAlloc(
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
+    // Committed allocation with no CPU access (`PAGE_NOACCESS` or 0) and explicit
+    // GPU access bits: strictly GPU-only, so skip `MEM_WRITE_WATCH` (when
+    // constrained) and register under `title_memory_write_combined` so
+    // `VICTORY_WC_NO_BACK=1` can keep shader writes on the card. Pure
+    // reservations (`MEM_COMMIT == 0`) keep write watching because later commits
+    // may grant CPU access.
+    let is_gpu_only_commit = kind & MEM_COMMIT != 0
+        && kind & MEM_RESERVE_PLACEHOLDER == 0
+        && (asked & HOST_PROTECTION) <= PAGE_NOACCESS
+        && asked & GPU_ACCESS_PROTECTION != 0;
+    let gpu_only = gpu_only_no_watch() && constrained && is_gpu_only_commit;
     if constrained {
         kind |= MEM_RESERVE;
         // The GPU side copies only the pages the title wrote since its last
         // copy (`victory_gpu`, decision 0007); placeholders cannot be
-        // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        // watched (their physical-page views are copied whole), and strictly
+        // GPU-only committed allocations never need write watching.
+        if kind & MEM_RESERVE_PLACEHOLDER == 0 && !gpu_only {
             kind |= MEM_WRITE_WATCH;
         }
     }
@@ -193,8 +215,10 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
-    // Write-combined: memory the title's CPU writes and does not read.
-    if !at.is_null() && asked & 0x400 != 0 {
+    // Write-combined (0x400) or strictly GPU-only committed memory: the
+    // title's CPU does not read it, so `VICTORY_WC_NO_BACK=1` can leave
+    // shader writes on the card without readback.
+    if !at.is_null() && (asked & 0x400 != 0 || is_gpu_only_commit) {
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
     if !at.is_null() && kind & MEM_COMMIT != 0 {
