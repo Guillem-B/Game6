@@ -868,6 +868,52 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Gives back a batch of dynamic slot ranges under a single `SHADER_HEAPS` read
+/// lock and one `HostHeap` lock per heap (`VICTORY_RELEASE_BATCH=0` disables).
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(slots: &[(usize, u32, u32)]) {
+    if slots.is_empty() {
+        return;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("VICTORY_RELEASE_BATCH").map_or(true, |v| v != "0")) {
+        for &(heap, first, n) in slots {
+            release_dynamic(heap, first, n);
+        }
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    // Common case: all ranges belong to the same heap.
+    let first_heap = slots[0].0;
+    if slots.iter().all(|&(h, _, _)| h == first_heap) {
+        if heaps.iter().any(|&(_, _, h)| h == first_heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(first_heap as *const Heap) }.host.get()
+        {
+            host.release_batch(slots.iter().map(|&(_, first, n)| (first, n)));
+        }
+        return;
+    }
+    let mut seen: Vec<usize> = Vec::with_capacity(4);
+    for &(heap, _, _) in slots {
+        if seen.contains(&heap) {
+            continue;
+        }
+        seen.push(heap);
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch(
+                slots
+                    .iter()
+                    .filter(|&&(h, _, _)| h == heap)
+                    .map(|&(_, first, n)| (first, n)),
+            );
+        }
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]

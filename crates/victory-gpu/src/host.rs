@@ -1634,6 +1634,8 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// Lock-free hint: true when `states` or `twins` has entries for `prelude`.
+    has_prelude_work: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: Mutex<Option<Prelude>>,
@@ -4713,6 +4715,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                has_prelude_work: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -7175,6 +7178,7 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.has_prelude_work.store(false, Ordering::Release);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7246,6 +7250,7 @@ impl HostList {
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
+                self.has_prelude_work.store(true, Ordering::Release);
                 self.changed_something();
                 None
             }
@@ -7270,6 +7275,7 @@ impl HostList {
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
+                self.has_prelude_work.store(true, Ordering::Release);
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -7321,13 +7327,16 @@ impl HostList {
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
-            .or_insert_with(|| TwinUse {
-                depth: depth.clone(),
-                twin: twin.clone(),
-                needs: [false; 2],
-                behind: [None; 2],
-                writing: false,
-                late: false,
+            .or_insert_with(|| {
+                self.has_prelude_work.store(true, Ordering::Release);
+                TwinUse {
+                    depth: depth.clone(),
+                    twin: twin.clone(),
+                    needs: [false; 2],
+                    behind: [None; 2],
+                    writing: false,
+                    late: false,
+                }
             });
         let was = (u.needs, u.behind, u.writing);
         let copy = match u.behind[side] {
@@ -7499,6 +7508,13 @@ impl HostList {
         uploads: &[(crate::texture::PreludeUpload, bool)],
         pooled: &mut Vec<Prelude>,
     ) -> Option<ID3D12CommandList> {
+        static FAST_PATH: OnceLock<bool> = OnceLock::new();
+        if *FAST_PATH.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_FAST_PATH").is_none_or(|v| v != "0"))
+            && uploads.is_empty()
+            && !self.has_prelude_work.load(Ordering::Acquire)
+        {
+            return None;
+        }
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);

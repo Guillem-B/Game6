@@ -2596,6 +2596,19 @@ impl HostHeap {
     /// a moment ago is shown after the draw's list ([`show_after`]; the draw
     /// reads the table's dynamic slots).
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
+        if mirror_cache() && index < self.count && quick_mirror() {
+            // SAFETY: the handle is a descriptor slot in title memory.
+            let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            let key = u64::from(generation) << 32 | u64::from(i);
+            if tag == VIEW_TAG
+                && self
+                    .quick
+                    .get(index as usize)
+                    .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+            {
+                return;
+            }
+        }
         if show_after()
             && index < self.count
             && let Some((key, view)) = descriptor_view(handle)
@@ -2607,7 +2620,7 @@ impl HostHeap {
         {
             return self.texture_slot_show_after(list, index, handle, key, view);
         }
-        self.mirror(index, handle, true);
+        self.mirror_only(index, handle, true);
     }
 
     fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, view: View, late: Option<u64>) {
@@ -3005,6 +3018,26 @@ impl HostHeap {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
+        }
+    }
+
+    /// Gives back multiple dynamic slot ranges in a single lock acquisition.
+    pub(crate) fn release_batch(&self, ranges: impl IntoIterator<Item = (u32, u32)>) {
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total = 0u32;
+        for (first, n) in ranges {
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            let end = (at + n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                total += slots.iter().filter(|taken| **taken).count() as u32;
+                slots.fill(false);
+            }
+        }
+        if total > 0 {
+            self.free.fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -3578,9 +3611,18 @@ impl HostHeap {
         if tag == VIEW_TAG
             && quick_mirror()
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
-            && let Some(view) = view_at(i, generation)
         {
-            return Some(view);
+            if mirror_cache() {
+                if let Some(view) = mirror_cache_get(key, i) {
+                    return Some(view);
+                }
+                if let Some(view) = view_at(i, generation) {
+                    mirror_cache_put(key, i, &view);
+                    return Some(view);
+                }
+            } else if let Some(view) = view_at(i, generation) {
+                return Some(view);
+            }
         }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
@@ -5077,6 +5119,31 @@ pub(crate) fn pop_causes() -> [u64; 4] {
 fn quick_mirror() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_MIRROR").is_none_or(|v| v != "0"))
+}
+
+/// Thread-local cache for repeated `mirror`/`mirror_after` quick-path lookups
+/// (`VICTORY_MIRROR_CACHE=0` disables).
+fn mirror_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MIRROR_CACHE").is_none_or(|v| v != "0"))
+}
+
+thread_local! {
+    static MIRROR_VIEW_CACHE: std::cell::RefCell<[(u64, Option<View>); 64]> =
+        const { std::cell::RefCell::new([const { (0, None) }; 64]) };
+}
+
+fn mirror_cache_get(key: u64, index: u32) -> Option<View> {
+    MIRROR_VIEW_CACHE.with(|cache| {
+        let slot = &cache.borrow()[(index as usize) & 63];
+        if slot.0 == key { slot.1.clone() } else { None }
+    })
+}
+
+fn mirror_cache_put(key: u64, index: u32, view: &View) {
+    MIRROR_VIEW_CACHE.with(|cache| {
+        cache.borrow_mut()[(index as usize) & 63] = (key, Some(view.clone()));
+    });
 }
 
 /// The records last seen of a heap, held ([`HostHeap::copied_begin`]).
