@@ -8302,10 +8302,14 @@ impl HostList {
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
-                        if !batch.due.is_empty() {
-                            batch.refresh_textures();
+                        if placed_through() {
+                            batch.placed_written(p.dst, p.len);
+                        } else {
+                            if !batch.due.is_empty() {
+                                batch.refresh_textures();
+                            }
+                            batch.title_written();
                         }
-                        batch.title_written();
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -8630,6 +8634,14 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+}
+
+/// Whether `Step::Placed` in `run_deferred` only flushes pending refreshes that
+/// overlap its destination instead of flushing the whole batch
+/// (`VICTORY_PLACED_THROUGH=0` restores the full-batch flush).
+fn placed_through() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_THROUGH").is_none_or(|v| v != "0"))
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -9100,6 +9112,28 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+    }
+
+    /// Before a placed copy writes `[dst, dst + len)` of title memory
+    /// (`VICTORY_PLACED_THROUGH`): only pending refreshes overlapping
+    /// `[dst, dst + len)` are flushed, and only overlapping `ahead` entries
+    /// are invalidated, keeping non-overlapping refreshes batched.
+    fn placed_written(&mut self, dst: usize, len: usize) {
+        if !self.due.is_empty() {
+            self.refresh_textures();
+        }
+        self.textures.clear();
+        let end = dst.saturating_add(len);
+        let overlapping: Vec<std::sync::Arc<crate::shadow::Shadow>> = self
+            .refreshes
+            .iter()
+            .filter(|(_, from, to)| *from < end && dst < *to)
+            .map(|(shadow, _, _)| shadow.clone())
+            .collect();
+        for shadow in overlapping {
+            self.flush_one(&shadow);
+        }
+        self.ahead.retain(|_, &mut (from, to)| !(from < end && dst < to));
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
