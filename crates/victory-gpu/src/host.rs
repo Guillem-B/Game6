@@ -8685,6 +8685,15 @@ fn ahead_of_writes() -> bool {
 /// earlier than its step: the title's bytes are the same until a step writes
 /// title memory, and behind such a step everything is asked for again, as it
 /// was.
+/// Whether `refresh_front` / `front_copy` skips empty/in-place spans before
+/// taking `Shadow`/`watch` locks, pre-sizes/reuses scratch buffers, and
+/// short-circuits redundant `watch::guarded` lookups. Enabled by default;
+/// `VICTORY_FRONT_COPY_FAST=0` disables it.
+pub(crate) fn front_copy_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FRONT_COPY_FAST").is_none_or(|v| v != "0"))
+}
+
 fn refresh_front() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
@@ -9201,7 +9210,11 @@ impl Batch {
             return;
         }
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut touches = Vec::new();
+        let mut touches = if front_copy_fast() {
+            Vec::with_capacity(steps + parts.len())
+        } else {
+            Vec::new()
+        };
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
                 touches.push(Touch::Part);
@@ -9251,6 +9264,10 @@ impl Batch {
     ) {
         planning.end();
         self.front = true;
+        let front_fast = front_copy_fast();
+        if front_fast {
+            self.ahead.reserve(spans.len());
+        }
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
@@ -9272,13 +9289,29 @@ impl Batch {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if front_fast {
+                spans.retain(|(shadow, from, to)| {
+                    *to > *from && !shadow.in_place() && !shadow.nothing_new(*from, *to - *from)
+                });
+            } else {
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            }
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
         let ahead = spans.len() > 1 && !crate::watch::ask_once_kept();
         if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+            let ranges: Vec<(usize, usize)> = if front_fast {
+                let mut v = Vec::with_capacity(spans.len());
+                for (shadow, from, to) in &spans {
+                    if *to > *from && shadow.asked_ahead() {
+                        v.push((*from, *to));
+                    }
+                }
+                v
+            } else {
+                spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect()
+            };
             crate::watch::ask_ahead(&ranges);
         }
         #[cfg(feature = "diagnostics")]
@@ -9324,6 +9357,9 @@ impl Batch {
             };
             let run_span = |idx: usize| {
                 let (shadow, from, to) = &spans[idx];
+                if front_fast && (*to <= *from || shadow.in_place()) {
+                    return;
+                }
                 if many && shadow.nothing_new(*from, *to - *from) {
                     #[cfg(feature = "diagnostics")]
                     FLUSHES[2].fetch_add(1, Ordering::Relaxed);

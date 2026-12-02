@@ -4390,6 +4390,43 @@ impl Shadow {
         if !self.has_pending.load(Ordering::Acquire) {
             return self.update_free(from, to);
         }
+        if crate::host::front_copy_fast() {
+            thread_local! {
+                static BUSY: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
+            }
+            let mut busy = BUSY.take();
+            busy.clear();
+            {
+                let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if pending.is_empty() {
+                    drop(pending);
+                    BUSY.set(busy);
+                    return self.update_free(from, to);
+                }
+                for &(a, e) in pending.iter() {
+                    if a < to && e > from {
+                        busy.push((a, e));
+                    }
+                }
+            }
+            if !busy.is_empty() {
+                busy.sort_unstable();
+                let (mut at, mut bytes) = (from, 0);
+                for &(a, e) in &busy {
+                    if a > at {
+                        bytes += self.update_free(at, a);
+                    }
+                    at = at.max(e);
+                }
+                if at < to {
+                    bytes += self.update_free(at, to);
+                }
+                BUSY.set(busy);
+                return bytes;
+            }
+            BUSY.set(busy);
+            return self.update_free(from, to);
+        }
         let mut busy: Vec<(usize, usize)> = {
             let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if pending.is_empty() {
@@ -4525,8 +4562,16 @@ impl Shadow {
             }
             if let Some((now, written)) = writes {
                 // (A range whose blocks rest after a write has no guard now.)
-                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
-                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                let prev = self.watched.load(Ordering::Relaxed);
+                let guarded = if crate::host::front_copy_fast() {
+                    prev == GUARDED || crate::watch::guarded(from, to)
+                } else {
+                    crate::watch::guarded(from, to) || prev == GUARDED
+                };
+                let next = if guarded { GUARDED } else { 1 };
+                if prev != next {
+                    self.watched.store(next, Ordering::Relaxed);
+                }
                 let copied = self.copy_stale(from, to, now, &written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]

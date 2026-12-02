@@ -106,6 +106,36 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// Exponential backoff interval in frames (1 -> 2 -> 4 -> 8 -> 16) for
+    /// re-hashing unchanged textures without dirty write-watch.
+    hash_backoff: u8,
+    /// Earliest frame at which to re-hash when no write-watch dirty occurred.
+    next_hash_frame: u64,
+}
+
+impl Last {
+    fn reset_hash_backoff(&mut self, frame: u64) {
+        self.hash_backoff = 1;
+        self.next_hash_frame = frame.saturating_add(1);
+    }
+
+    fn note_hash_unchanged(&mut self, frame: u64) {
+        let next = self.hash_backoff.max(1).saturating_mul(2).min(16);
+        self.hash_backoff = next;
+        self.next_hash_frame = frame.saturating_add(u64::from(next));
+    }
+
+    fn hash_backoff_skip(&self, frame: u64) -> bool {
+        self.hash.is_some() && frame < self.next_hash_frame
+    }
+}
+
+/// Whether unchanged resident textures use progressive exponential backoff
+/// (1 -> 2 -> 4 -> 8 -> 16 frames) for re-hashing when no write-watch dirty
+/// occurred. Enabled by default; `VICTORY_TEXTURE_HASH_BACKOFF=0` disables it.
+fn texture_hash_backoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HASH_BACKOFF").is_none_or(|v| v != "0"))
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -1266,6 +1296,8 @@ impl Staging {
                 return 0;
             }
             last.asked = now;
+            last.hash_backoff = 1;
+            last.next_hash_frame = 0;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
@@ -1289,6 +1321,7 @@ impl Staging {
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
+        let mut skip_backoff = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
@@ -1297,6 +1330,11 @@ impl Staging {
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
+            if !unwritten {
+                last.hash_backoff = 1;
+                last.next_hash_frame = 0;
+                skip_backoff = true;
+            }
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
                 .is_multiple_of(HASH_EVERY);
@@ -1306,10 +1344,22 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if unwritten && !turn && !hot {
-                return 0;
+            if hot {
+                skip_backoff = true;
+            }
+            if unwritten && !hot {
+                if texture_hash_backoff() {
+                    if last.hash_backoff_skip(frame) {
+                        return 0;
+                    }
+                } else if !turn {
+                    return 0;
+                }
             }
             blind = unwritten;
+        }
+        if !alone && !skip_backoff && texture_hash_backoff() && last.hash_backoff_skip(crate::frame::current()) {
+            return 0;
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
@@ -1355,9 +1405,11 @@ impl Staging {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = digest(read);
                 if last.hash == Some(hash) {
+                    last.note_hash_unchanged(frame);
                     return false;
                 }
                 last.hash = Some(hash);
+                last.reset_hash_backoff(frame);
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
@@ -1374,14 +1426,17 @@ impl Staging {
             return size;
         }
         if through_copy() || !crate::watch::soft_runs(self.memory as usize, size).is_empty() {
+            let frame = crate::frame::current();
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
+                    last.note_hash_unchanged(frame);
                     return size;
                 }
                 last.hash = Some(hash);
+                last.reset_hash_backoff(frame);
                 found_blind(last);
                 self.detile(tiled);
                 self.keep_whole(tiled);
@@ -1393,13 +1448,16 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
+        let frame = crate::frame::current();
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
+            last.note_hash_unchanged(frame);
             return size;
         }
         last.hash = Some(hash);
+        last.reset_hash_backoff(frame);
         found_blind(last);
         self.detile(tiled);
         self.keep_whole(tiled);
