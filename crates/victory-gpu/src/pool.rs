@@ -81,6 +81,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         {
             pool.reclaim(now(), limit, true);
         }
+        if crate::residency::trim_idle_on()
+            && let Ok(mut pool) = STAGING.try_lock()
+        {
+            pool.reclaim(now(), limit.min(1), true);
+        }
         return;
     }
     // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a: fewer
@@ -106,6 +111,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             limit
         };
         pool.reclaim(tick, staging_limit, true);
+    }
+}
+
+/// Reclaims idle texture staging pool blocks (`STAGING`), keeping `0` spares
+/// when `aggressive` (commit valve) or `1` spare otherwise.
+pub(crate) fn trim_idle_staging(aggressive: bool) {
+    if let Ok(mut pool) = STAGING.try_lock() {
+        pool.reclaim(now(), usize::from(!aggressive), true);
     }
 }
 

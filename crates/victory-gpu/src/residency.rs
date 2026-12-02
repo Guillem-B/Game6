@@ -191,6 +191,71 @@ pub(crate) fn mirror_evict_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_MIRROR_EVICT").is_none_or(|v| v != "0"))
 }
 
+/// Whether idle staging/scratch pools are trimmed cadenced during `host::sweep`
+/// (`VICTORY_TRIM_IDLE`, enabled by default; `0` disables).
+pub(crate) fn trim_idle_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TRIM_IDLE").is_none_or(|v| v != "0"))
+}
+
+/// Whether the RAM/commit pressure relief valve is enabled
+/// (`VICTORY_COMMIT_VALVE`, enabled by default; `0` disables).
+pub(crate) fn commit_valve_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMMIT_VALVE").is_none_or(|v| v != "0"))
+}
+
+const COMMIT_VALVE_CADENCE_MS: u64 = 5_000;
+static LAST_COMMIT_VALVE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn commit_valve_triggered(free_phys: u64, avail_commit: u64) -> bool {
+    free_phys < 4 * GIB || avail_commit < 2 * GIB
+}
+
+fn commit_valve_due(now_ms: u64, last_ms: u64, cadence_ms: u64) -> bool {
+    last_ms == 0 || now_ms >= last_ms.saturating_add(cadence_ms)
+}
+
+/// Under `VICTORY_COMMIT_VALVE`, when physical RAM (`< 4 GiB`) or available
+/// commit (`< 2 GiB`) is low, compacts the process heap at most once every 5 s
+/// and returns `true` so `host::sweep` can prioritize trimming idle pools.
+pub(crate) fn commit_valve_check_and_compact(now_ms: u64) -> bool {
+    if !commit_valve_on() {
+        return false;
+    }
+    let last = LAST_COMMIT_VALVE_MS.load(Ordering::Relaxed);
+    if !commit_valve_due(now_ms, last, COMMIT_VALVE_CADENCE_MS) {
+        return false;
+    }
+    let under_pressure = pressured()
+        || critical_commit()
+        || memory_status()
+            .is_some_and(|s| commit_valve_triggered(s.ullAvailPhys, s.ullAvailPageFile));
+    if !under_pressure {
+        return false;
+    }
+    if LAST_COMMIT_VALVE_MS
+        .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+        // SAFETY: `GetProcessHeap()` returns the process default heap handle;
+        // `HeapCompact` is a safe Win32 call that coalesces adjacent free blocks
+        // and decommits large unused regions.
+        unsafe {
+            let heap = GetProcessHeap();
+            if !heap.is_null() {
+                HeapCompact(heap, 0);
+            }
+        }
+    }
+    true
+}
+
 /// Pure helper computing the idle eviction threshold (in milliseconds) for
 /// CPU buffer mirrors given current residency/RAM state and an optional user
 /// override (`VICTORY_MIRROR_IDLE_MS`).
@@ -406,5 +471,15 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn commit_valve_triggers_on_low_ram_or_commit_and_respects_cadence() {
+        assert!(commit_valve_triggered(3 * GIB, 8 * GIB));
+        assert!(commit_valve_triggered(8 * GIB, GIB));
+        assert!(!commit_valve_triggered(4 * GIB, 2 * GIB));
+        assert!(commit_valve_due(1_000, 0, COMMIT_VALVE_CADENCE_MS));
+        assert!(!commit_valve_due(4_999, 1_000, COMMIT_VALVE_CADENCE_MS));
+        assert!(commit_valve_due(6_000, 1_000, COMMIT_VALVE_CADENCE_MS));
     }
 }

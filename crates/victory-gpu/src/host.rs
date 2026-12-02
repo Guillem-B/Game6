@@ -574,6 +574,22 @@ fn sweep() {
     trim_spare_uploads();
     if crate::residency::pressured() {
         trim_spare_chunks();
+    } else if crate::residency::trim_idle_on() {
+        static LAST_TRIM_IDLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let last_trim = LAST_TRIM_IDLE.load(Ordering::Relaxed);
+        if now >= last_trim + 5_000
+            && LAST_TRIM_IDLE
+                .compare_exchange(last_trim, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            trim_spare_chunks();
+            crate::pool::trim_idle_staging(false);
+        }
+    }
+    if crate::residency::commit_valve_check_and_compact(now) {
+        trim_spare_chunks();
+        trim_spare_uploads();
+        crate::pool::trim_idle_staging(true);
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();

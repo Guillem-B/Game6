@@ -3227,6 +3227,34 @@ pub(crate) fn card_window_idle_ms() -> u64 {
     })
 }
 
+/// Seconds an idle loose title-memory window is kept before cadenced eviction
+/// (`VICTORY_WINDOW_IDLE_S`, default `60`; `0` disables).
+pub(crate) fn window_idle_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let secs = std::env::var("VICTORY_WINDOW_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(60);
+        (secs > 0).then(|| secs.saturating_mul(1_000))
+    })
+}
+
+const WINDOW_IDLE_MAX_PER_TICK: usize = 8;
+const WINDOW_IDLE_CADENCE_MS: u64 = 2_000;
+static LAST_WINDOW_IDLE_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Pure helper for `VICTORY_WINDOW_IDLE_S` anti-thrash cadence: returns
+/// `Some(max_per_tick)` when at least `cadence_ms` has elapsed since the last
+/// cadenced eviction (or on the first run), otherwise `None`.
+fn window_idle_cap(now_ms: u64, last_sweep_ms: u64, cadence_ms: u64, max_per_tick: usize) -> Option<usize> {
+    if last_sweep_ms == 0 || now_ms >= last_sweep_ms.saturating_add(cadence_ms) {
+        Some(max_per_tick)
+    } else {
+        None
+    }
+}
+
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
@@ -3252,9 +3280,11 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
-    if crate::residency::critical_commit() {
+    let critical = crate::residency::critical_commit();
+    let pressured = crate::residency::pressured();
+    if critical {
         idle_ms = idle_ms.min(500);
-    } else if crate::residency::pressured() || crate::residency::vram_capped_lately() {
+    } else if pressured || crate::residency::vram_capped_lately() {
         idle_ms = idle_ms.min(1_000);
     }
     let card_idle_ms = if crate::residency::vram_capped_lately() {
@@ -3265,6 +3295,16 @@ pub(crate) fn let_go_idle() {
     } else {
         None
     };
+    let now = crate::host::now_ms();
+    let win_idle_ms = window_idle_ms();
+    let cadence_cap = win_idle_ms.and_then(|_| {
+        window_idle_cap(
+            now,
+            LAST_WINDOW_IDLE_SWEEP_MS.load(Ordering::Relaxed),
+            WINDOW_IDLE_CADENCE_MS,
+            WINDOW_IDLE_MAX_PER_TICK,
+        )
+    });
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3275,21 +3315,29 @@ pub(crate) fn let_go_idle() {
             let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
                 .iter()
                 .filter(|(_, s)| {
-                    let threshold = if s.card.is_some() || s.mapped {
+                    let mut threshold = if s.card.is_some() || s.mapped {
                         card_idle_ms.map_or(idle_ms, |ms| idle_ms.min(ms))
                     } else {
                         idle_ms
                     };
+                    if let Some(win_ms) = win_idle_ms
+                        && cadence_cap.is_some()
+                    {
+                        threshold = threshold.min(win_ms);
+                    }
                     Arc::strong_count(s) == 1
                         && crate::host::long_ago(s.used.load(Ordering::Relaxed), threshold, IDLE_FRAMES)
                         && crate::host::references(&s.buffer) == 1
+                        && s.card
+                            .as_ref()
+                            .is_none_or(|c| crate::host::references(&c.staging) == 1)
                 })
                 .map(|(&key, s)| {
                     (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
                 })
                 .collect();
             eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
-            let victims = if keep == u64::MAX {
+            let mut victims: Vec<usize> = if keep == u64::MAX {
                 (0..eligible.len()).collect()
             } else {
                 let entries: Vec<(u64, u64, usize)> = eligible
@@ -3298,10 +3346,18 @@ pub(crate) fn let_go_idle() {
                     .collect();
                 window_victims(&entries, keep)
             };
+            if keep == u64::MAX && !critical && !pressured
+                && let Some(max_n) = cadence_cap
+            {
+                victims.truncate(max_n);
+            }
             victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
         }
     };
     if !gone.is_empty() {
+        if cadence_cap.is_some() {
+            LAST_WINDOW_IDLE_SWEEP_MS.store(now, Ordering::Relaxed);
+        }
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
@@ -6362,9 +6418,17 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        WINDOW, WINDOW_IDLE_CADENCE_MS, WINDOW_IDLE_MAX_PER_TICK, cover, default_card_limits_mb,
+        grid, holder, longest_tail, resolve_card_limits, tail_of, window_idle_cap, window_of,
+        window_victims,
     };
+
+    #[test]
+    fn window_idle_cap_enforces_2s_cadence_and_8_window_limit() {
+        assert_eq!(window_idle_cap(1_000, 0, WINDOW_IDLE_CADENCE_MS, WINDOW_IDLE_MAX_PER_TICK), Some(8));
+        assert_eq!(window_idle_cap(2_999, 1_000, WINDOW_IDLE_CADENCE_MS, WINDOW_IDLE_MAX_PER_TICK), None);
+        assert_eq!(window_idle_cap(3_000, 1_000, WINDOW_IDLE_CADENCE_MS, WINDOW_IDLE_MAX_PER_TICK), Some(8));
+    }
 
     #[test]
     fn window_budget_evicts_oldest_only_until_it_fits() {
