@@ -70,6 +70,7 @@ if ($Tuned) {
     foreach ($k in $tunedSettings.Keys) { $settings[$k] = $tunedSettings[$k] }
 }
 if ($RayTracing) {
+    $settings.VICTORY_AMBIENT = '0'
     $settings.VICTORY_BVH_BUILDER = '1'
     $settings.VICTORY_MEMORY_CARD_MB = '2048'
     if (-not $settings.ContainsKey('VICTORY_VRAM_CAP_MB')) {

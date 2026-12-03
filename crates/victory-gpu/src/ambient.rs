@@ -737,6 +737,9 @@ pub(crate) fn note_miss(note: MissNote) {
 /// if it recorded nothing.
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
+    if !on() {
+        return false;
+    }
     let Some(pass) = pass() else {
         return false;
     };
