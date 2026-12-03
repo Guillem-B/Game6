@@ -74,6 +74,28 @@ impl Instruction {
     }
 }
 
+/// Fast check for whether reachable code contains `image_bvh_intersect_ray`
+/// (MIMG 0x0e6) or `image_bvh64_intersect_ray` (MIMG 0x0e7).
+pub fn has_bvh_intersect(code: &[u8]) -> bool {
+    if !code.len().is_multiple_of(4) {
+        return false;
+    }
+    // Quick linear pre-filter: MIMG encoding (bits 31:26 = 0x3C), bit 0 = 1
+    // (opcode bit 7), bits 24:18 = 0x66 or 0x67 (opcodes 0x0e6 / 0x0e7).
+    let maybe = code.chunks_exact(4).any(|chunk| {
+        let w = u32::from_le_bytes(chunk.try_into().expect("4 bytes"));
+        (w >> 26) == 0x3C && (w & 1) == 1 && ((w >> 18) & 0x7E) == 0x66
+    });
+    if !maybe {
+        return false;
+    }
+    decode(code).is_ok_and(|insts| {
+        insts
+            .iter()
+            .any(|i| i.encoding == Encoding::Mimg && matches!(i.opcode, 0x0e6 | 0x0e7))
+    })
+}
+
 /// Decodes every instruction reachable from offset 0, sorted by offset.
 pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     if !code.len().is_multiple_of(4) {
@@ -518,5 +540,30 @@ mod tests {
         );
         // s_cbranch_scc0 into the literal of the s_mov_b32 at 4.
         assert!(decode(&bytes(&[sopp(0x04, 1), 0xBE80_03FF, S_ENDPGM, S_ENDPGM])).is_err());
+    }
+
+    #[test]
+    fn has_bvh_intersect_detects_only_reachable_bvh_instructions() {
+        assert!(!has_bvh_intersect(&bytes(&[S_ENDPGM])));
+        // Unreachable constant table dword after s_endpgm matching image_bvh64_intersect_ray.
+        assert!(!has_bvh_intersect(&bytes(&[S_ENDPGM, 0xF19C_9F07])));
+        // Reachable image_bvh_intersect_ray (0x0e6).
+        assert!(has_bvh_intersect(&bytes(&[
+            0xF198_9F07,
+            0x0002_0D01,
+            0x0605_0403,
+            0x0A09_0807,
+            0x0000_0C0B,
+            S_ENDPGM,
+        ])));
+        // Reachable image_bvh64_intersect_ray (0x0e7).
+        assert!(has_bvh_intersect(&bytes(&[
+            0xF19C_9F07,
+            0x0002_0D01,
+            0x0504_0302,
+            0x0908_0706,
+            0x000C_0B0A,
+            S_ENDPGM,
+        ])));
     }
 }

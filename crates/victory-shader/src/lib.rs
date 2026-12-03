@@ -34,6 +34,29 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
 
+/// Returns whether the console shader container's native program executes
+/// `image_bvh_intersect_ray` or `image_bvh64_intersect_ray`.
+pub fn uses_bvh_intersect(container: &[u8]) -> bool {
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(dxil) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    let Ok(programs) = native_programs(dxil.data) else {
+        return false;
+    };
+    programs
+        .into_iter()
+        .find(|p| {
+            matches!(
+                p.stage,
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+            )
+        })
+        .is_some_and(|p| gfx10::has_bvh_intersect(&p.code))
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
     #[error("not a DXBC container")]

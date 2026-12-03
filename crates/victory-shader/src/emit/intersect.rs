@@ -25,7 +25,7 @@
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
 //! box node, 16 for a 16-bit one, 10 for a triangle.
 
-use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
+use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, fmf, pred};
 use crate::bvh;
 use crate::resource::BvhNodes;
 
@@ -246,7 +246,11 @@ impl<'a> Lower<'a> {
             let at = self.s.m.select(c, inside, at, outside);
             return (handle, at, inside);
         }
-        let (handle, byte) = self.memory(low, high, guard, false);
+        let (handle, byte) = if crate::emit::bvh_opt() {
+            self.memory_readonly(low, high, guard)
+        } else {
+            self.memory(low, high, guard, false)
+        };
         let mapped = self.page_there.expect("memory says");
         (handle, byte, mapped)
     }
@@ -273,6 +277,93 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+    }
+
+    /// Reads `count` dwords from the second 64 bytes of a 128-byte node,
+    /// returning the words and (for title memory) whether the second half's
+    /// page is mapped. When `VICTORY_BVH_OPT != 0` and the node is in title
+    /// memory, takes a same-page fast path when `(low & 0xFFFF) < 0xFFC0`,
+    /// reusing the first half's handle and `byte + 64` (avoiding a `phi` of
+    /// `dx.types.Handle`, which DXIL forbids).
+    fn bvh_second_half_words(&mut self, at: NodeAt, count: u32) -> (Vec<V>, Option<V>) {
+        if crate::emit::bvh_opt()
+            && let NodeAt::Memory {
+                handle,
+                byte,
+                low,
+                high,
+                mapped,
+            } = at
+        {
+            let c = self.cur;
+            let (k64k, klimit, k64) = (
+                self.s.m.i32(0xFFFF),
+                self.s.m.i32(0xFFC0),
+                self.s.m.i32(64),
+            );
+            let page_off = self.s.m.bin(c, Bin::And, low, k64k);
+            let same_page = self.s.m.cmp(c, pred::IULT, page_off, klimit);
+            let fast_block = self.s.m.new_block();
+            let slow_block = self.s.m.new_block();
+            let join = self.s.m.new_block();
+            self.s
+                .m
+                .terminate(c, Term::CondBr(same_page, fast_block, slow_block));
+
+            self.cur = fast_block;
+            let fast_byte = self.s.m.bin(fast_block, Bin::Add, byte, k64);
+            let fast_at = NodeAt::Memory {
+                handle,
+                byte: fast_byte,
+                low,
+                high,
+                mapped,
+            };
+            let fast_words = self.bvh_node_words(fast_at, None, 0, count);
+            let fast_end = self.cur;
+            self.s.m.terminate(fast_end, Term::Br(join));
+
+            self.cur = slow_block;
+            let (slow_low, slow_high) = self.address_plus(low, high, 64);
+            // Every lane in this block runs the instruction.
+            let (slow_handle, slow_byte, slow_mapped) =
+                self.bvh_memory(slow_low, slow_high, None);
+            let slow_at = NodeAt::Memory {
+                handle: slow_handle,
+                byte: slow_byte,
+                low: slow_low,
+                high: slow_high,
+                mapped: slow_mapped,
+            };
+            let slow_words = self.bvh_node_words(slow_at, None, 0, count);
+            let slow_end = self.cur;
+            self.s.m.terminate(slow_end, Term::Br(join));
+
+            self.cur = join;
+            let i32t = self.s.t.i32;
+            let mut words = Vec::with_capacity(count as usize);
+            for k in 0..count as usize {
+                let phi = self.s.m.phi(join, i32t);
+                self.s
+                    .m
+                    .set_phi(phi, vec![(fast_words[k], fast_end), (slow_words[k], slow_end)]);
+                words.push(phi);
+            }
+            let i1t = self.s.m.type_of(mapped);
+            let phi_mapped = self.s.m.phi(join, i1t);
+            self.s
+                .m
+                .set_phi(phi_mapped, vec![(mapped, fast_end), (slow_mapped, slow_end)]);
+            return (words, Some(phi_mapped));
+        }
+
+        let second = self.bvh_second_half(at);
+        let words = self.bvh_node_words(second, None, 0, count);
+        let mapped = match second {
+            NodeAt::Memory { mapped, .. } => Some(mapped),
+            NodeAt::Buffer { .. } => None,
+        };
+        (words, mapped)
     }
 
     /// `count` dwords of 64 bytes of a node from their byte `base` + `offset`
@@ -346,8 +437,8 @@ impl<'a> Lower<'a> {
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
         let mut words = self.bvh_node_words(at, None, 16, 12);
-        let second = self.bvh_second_half(at);
-        words.extend(self.bvh_node_words(second, None, 0, 12));
+        let (second_words, second_mapped) = self.bvh_second_half_words(at, 12);
+        words.extend(second_words);
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
         // (The look for the second half goes on in another block.)
         let wide_block = self.cur;
@@ -378,8 +469,8 @@ impl<'a> Lower<'a> {
         // A page that is not there reads zeros, which are a child and a box:
         // no child of it is hit. (The last two boxes of a 128-byte node are in
         // its second half.)
-        let there = match (at, second) {
-            (NodeAt::Memory { mapped: first, .. }, NodeAt::Memory { mapped: last, .. }) => {
+        let there = match (at, second_mapped) {
+            (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
                 let i1t = self.s.m.type_of(first);
                 let mapped = self.s.m.phi(join, i1t);
                 self.s
@@ -415,14 +506,27 @@ impl<'a> Lower<'a> {
         );
         let mut ids = [none; 4];
         let mut distances = [infinity; 4];
+        let fast_slab = crate::emit::bvh_opt();
         for n in 0..4 {
             let bx = &coords[6 * n..6 * n + 6];
             let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
             for a in 0..3 {
-                let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
-                let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
-                let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
-                let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
+                let (low, high) = if fast_slab {
+                    let low = self.s.m.bin_fast(c, Bin::Sub, bx[a], ray.origin[a], fmf::SAFE);
+                    let low = self.s.m.bin_fast(c, Bin::Mul, low, inverse[a], fmf::SAFE);
+                    let high =
+                        self.s
+                            .m
+                            .bin_fast(c, Bin::Sub, bx[3 + a], ray.origin[a], fmf::SAFE);
+                    let high = self.s.m.bin_fast(c, Bin::Mul, high, inverse[a], fmf::SAFE);
+                    (low, high)
+                } else {
+                    let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
+                    let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
+                    let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
+                    let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
+                    (low, high)
+                };
                 near[a] = self.binary(36, low, high);
                 far[a] = self.binary(35, low, high);
             }

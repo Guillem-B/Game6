@@ -196,6 +196,9 @@ struct Translate<'a, F> {
     translate: F,
     /// The build of the translator, written into the entry.
     source: &'a str,
+    /// Byte length of the console container inside `input` (starting at byte 32),
+    /// excluding any optional trailing key tag (e.g. `b"bvh_opt_v1"`).
+    container_len: usize,
     ran: AtomicBool,
 }
 
@@ -209,7 +212,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(&input[32..32 + self.container_len])
+            .map_err(anyhow::Error::msg)?;
         Ok(encode(&shader, self.source))
     }
 }
@@ -226,6 +230,11 @@ fn cached(
     cached_by(cache, build, SOURCE, container, translate, refresh)
 }
 
+/// Tag appended to the cache key only for containers that use
+/// `image_bvh*_intersect_ray` when `VICTORY_BVH_OPT != 0`, keeping the v1
+/// cache key of all non-BVH shaders unchanged.
+const BVH_OPT_KEY_TAG: &[u8] = b"bvh_opt_v1";
+
 /// [`cached`] with the build of the translator given (`source`).
 fn cached_by(
     cache: &Cache,
@@ -235,10 +244,36 @@ fn cached_by(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
     refresh: bool,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
+    cached_by_with_bvh_opt(
+        cache,
+        build,
+        source,
+        container,
+        translate,
+        refresh,
+        victory_shader::emit::bvh_opt(),
+    )
+}
+
+fn cached_by_with_bvh_opt(
+    cache: &Cache,
+    build: &[u8; 32],
+    source: &str,
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    refresh: bool,
+    bvh_opt: bool,
+) -> Result<HostShader, String> {
+    let tag: &[u8] = if bvh_opt && victory_shader::uses_bvh_intersect(container) {
+        BVH_OPT_KEY_TAG
+    } else {
+        &[]
+    };
+    let input = [&build[..], container, tag].concat();
     let converter = Translate {
         translate,
         source,
+        container_len: container.len(),
         ran: AtomicBool::new(false),
     };
     let mut old: Option<HostShader> = None;
@@ -594,5 +629,128 @@ mod tests {
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();
         assert!(s >= stale + 2 && r > refreshed && c > changed, "{s} {r} {c}");
+    }
+
+    /// Builds a minimal valid DXBC container with a single raw (`0x0c`) CS
+    /// native program whose machine code is `words`.
+    fn cs_container(words: &[u32]) -> Vec<u8> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // FSSM payload: graphics slot count (6) + 8 slots up to CS at 0x60.
+        let mut payload = 6u64.to_le_bytes().to_vec();
+        payload.resize(0x68, 0);
+        for at in [0x08usize, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60] {
+            payload[at..at + 8].copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
+        }
+        let record = payload.len() as u64;
+        payload[0x60..0x68].copy_from_slice(&record.to_le_bytes());
+        let record_size = 0x54u64;
+        let stage_data = 0x40usize; // covers CS thread-group size at E+0x28..0x34
+        let code_at = record + record_size + stage_data as u64;
+        payload.extend_from_slice(&code_at.to_le_bytes());
+        payload.extend_from_slice(&(code.len() as u64).to_le_bytes());
+        payload.resize(record as usize + 0x50, 0);
+        payload.extend_from_slice(&(16u32 | (31 << 20)).to_le_bytes()); // VGPRs/SGPRs
+        // Stage data: thread group (1, 1, 1) at E+0x28.
+        let mut sd = vec![0u8; stage_data];
+        sd[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
+        sd[0x2c..0x30].copy_from_slice(&1u32.to_le_bytes());
+        sd[0x30..0x34].copy_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&sd);
+        payload.extend_from_slice(&code);
+
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend_from_slice(&0x101u32.to_le_bytes());
+        fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        fssm.extend_from_slice(&payload);
+
+        // DXIL part with XDAT table containing one KIND_NATIVE_RAW (0x0c) blob.
+        let mut dxil_part = vec![0u8; 0x18];
+        dxil_part.extend_from_slice(b"XDAT");
+        dxil_part.extend_from_slice(&1u32.to_le_bytes());
+        dxil_part.extend_from_slice(&0x24u32.to_le_bytes());
+        let blob_off = (dxil_part.len() + 12) as u32;
+        dxil_part.extend_from_slice(&0x0cu32.to_le_bytes());
+        dxil_part.extend_from_slice(&blob_off.to_le_bytes());
+        dxil_part.extend_from_slice(&(fssm.len() as u32).to_le_bytes());
+        dxil_part.extend_from_slice(&fssm);
+
+        // Minimal DXBC container wrapping that single DXIL part.
+        let part_offset = 32 + 4; // 32-byte header + 1 u32 offset table entry
+        let total_size = part_offset + 8 + dxil_part.len();
+        let mut out = Vec::with_capacity(total_size);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]); // hash (not checked by parser)
+        out.extend_from_slice(&1u32.to_le_bytes()); // version
+        out.extend_from_slice(&(total_size as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // part count
+        out.extend_from_slice(&(part_offset as u32).to_le_bytes());
+        out.extend_from_slice(b"DXIL");
+        out.extend_from_slice(&(dxil_part.len() as u32).to_le_bytes());
+        out.extend_from_slice(&dxil_part);
+        out
+    }
+
+    #[test]
+    fn bvh_opt_preserves_v1_key_for_normal_shaders_and_isolates_bvh_shaders() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [11u8; 32];
+
+        let normal = cs_container(&[0xBF81_0000]); // s_endpgm
+        let bvh = cs_container(&[
+            // image_bvh64_intersect_ray v[13:16], [v1..v12], s[8:11]
+            0xF19C_9F07,
+            0x0002_0D01,
+            0x0504_0302,
+            0x0908_0706,
+            0x000C_0B0A,
+            0xBF81_0000, // s_endpgm
+        ]);
+
+        assert!(!victory_shader::uses_bvh_intersect(&normal));
+        assert!(victory_shader::uses_bvh_intersect(&bvh));
+
+        let runs = AtomicU64::new(0);
+        let translate = |expected: &[u8]| {
+            let expected = expected.to_vec();
+            let runs = &runs;
+            move |got: &[u8]| {
+                assert_eq!(got, expected.as_slice(), "container bytes must not include key tag");
+                runs.fetch_add(1, Ordering::Relaxed);
+                Ok(shader())
+            }
+        };
+
+        // Populate v1 cache with VICTORY_BVH_OPT=0.
+        assert_eq!(
+            cached_by_with_bvh_opt(&cache, &build, "src", &normal, translate(&normal), false, false),
+            Ok(shader())
+        );
+        assert_eq!(
+            cached_by_with_bvh_opt(&cache, &build, "src", &bvh, translate(&bvh), false, false),
+            Ok(shader())
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+
+        // With VICTORY_BVH_OPT=1: normal shader MUST hit v1 cache (0 recompiles).
+        assert_eq!(
+            cached_by_with_bvh_opt(&cache, &build, "src", &normal, translate(&normal), false, true),
+            Ok(shader())
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "normal shader must keep v1 cache key");
+
+        // With VICTORY_BVH_OPT=1: BVH shader MUST use isolated key (1 recompile).
+        assert_eq!(
+            cached_by_with_bvh_opt(&cache, &build, "src", &bvh, translate(&bvh), false, true),
+            Ok(shader())
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 3, "BVH shader must get isolated cache key");
+
+        // Subsequent lookup with VICTORY_BVH_OPT=1 hits the isolated entry.
+        assert_eq!(
+            cached_by_with_bvh_opt(&cache, &build, "src", &bvh, translate(&bvh), false, true),
+            Ok(shader())
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
     }
 }

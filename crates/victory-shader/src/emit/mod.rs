@@ -266,6 +266,25 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`bvh_opt`] for the tests of one thread.
+    static BVH_OPT_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_BVH_OPT`: optimizations for `image_bvh*_intersect_ray` (same-page
+/// fast path for 128-byte box nodes, cacheable non-coherent BVH node reads,
+/// and safe fast-math on box slab tests). Enabled by default (`!= "0"`);
+/// setting `0` restores the previous v1 lowering and cache key.
+pub fn bvh_opt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = BVH_OPT_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_OPT").is_none_or(|v| v != "0"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

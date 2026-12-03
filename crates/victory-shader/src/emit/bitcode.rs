@@ -144,9 +144,23 @@ pub(crate) mod pred {
     pub const SLE: u8 = 41;
 }
 
+/// LLVM 3.7 fast-math flags for floating-point binary operations
+/// (`FUNC_CODE_INST_BINOP` optional 4th operand).
+pub(crate) mod fmf {
+    /// `nnan`: No NaNs.
+    pub const NNAN: u8 = 1 << 1;
+    /// `ninf`: No Infs.
+    pub const NINF: u8 = 1 << 2;
+    /// `nsz`: No Signed Zeros.
+    pub const NSZ: u8 = 1 << 3;
+    /// Safe fast-math subset (`nnan | ninf | nsz`) for BVH box slab tests.
+    pub const SAFE: u8 = NNAN | NINF | NSZ;
+}
+
 #[derive(Debug, Clone)]
 enum Op {
     Bin(Bin, V, V),
+    BinFast(Bin, V, V, u8),
     Cast(Cast, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -419,6 +433,10 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+    pub fn bin_fast(&mut self, block: usize, op: Bin, a: V, b: V, flags: u8) -> V {
+        let ty = self.type_of(a);
+        self.push(block, ty, Op::BinFast(op, a, b, flags))
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -840,6 +858,9 @@ impl Module {
                 };
                 match &inst.op {
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::BinFast(op, a, b, flags) => {
+                        w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(*flags)])
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -909,7 +930,11 @@ const TYPE_BLOCK: u64 = 17;
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     match op {
-        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+        Op::Bin(_, a, b)
+        | Op::BinFast(_, a, b, _)
+        | Op::Cmp(_, a, b)
+        | Op::Store(a, b)
+        | Op::AtomicRmw(_, a, b) => {
             f(*a);
             f(*b);
         }
