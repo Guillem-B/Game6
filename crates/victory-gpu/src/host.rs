@@ -592,6 +592,7 @@ fn sweep() {
         crate::pool::trim_idle_staging(true);
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::pool::trim_card_pool(crate::residency::vram_capped_lately());
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -1606,6 +1607,17 @@ struct BatchBuf(ID3D12Resource);
 // back to COMMON.
 unsafe impl Send for BatchBuf {}
 
+/// A `CARD_POOL`-eligible UAV resource kept alive until its owning `HostList`
+/// resets or drops, then retired via [`retire_resource`].
+struct KeptCardResource(ID3D12Resource);
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for KeptCardResource {}
+impl Drop for KeptCardResource {
+    fn drop(&mut self) {
+        retire_resource(self.0.clone());
+    }
+}
+
 static SPARE_BATCH: Mutex<Vec<BatchBuf>> = Mutex::new(Vec::new());
 const SPARE_BATCH_MAX: usize = 64;
 
@@ -1634,7 +1646,9 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
             }
         }
     }
-    drop(overflow);
+    for buf in overflow {
+        retire_resource(buf);
+    }
 }
 
 /// A host command list and its allocator, always used together.
@@ -1715,6 +1729,16 @@ static PRELUDE_POOL: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        if let Some(Some(buf)) = self.card_budget.take() {
+            retire_resource(buf);
+        }
+        if let Some((buf, _)) = self.indirect_args.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            retire_resource(buf);
+        }
+        let batches = std::mem::take(&mut self.batch_args.get_mut().unwrap_or_else(|e| e.into_inner()).0);
+        for buf in batches {
+            retire_resource(buf);
+        }
         if let Some(slot) = self.rt_stamps.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             rt_stamps_return(slot);
         }
@@ -3103,6 +3127,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Replaced `CARD_POOL`-eligible UAV scratch buffers kept alive until the
+    /// list resets or drops, then retired via [`retire_resource`].
+    kept_resources: Vec<KeptCardResource>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -8470,7 +8497,7 @@ impl HostList {
         if let Some((old_buf, _)) = old {
             // It ends the list common, as every scratch buffer does.
             self.indirect_common(&old_buf);
-            self.keep(&old_buf);
+            self.deferred().kept_resources.push(KeptCardResource(old_buf));
         }
         Some(buffer)
     }
@@ -10827,6 +10854,21 @@ impl Meter {
                     objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
                 );
                 crate::diag_22_7::log_five_seconds(frames);
+                if crate::diag_22_7::enabled() {
+                    let ps = crate::pool::vram_stats();
+                    let wb = crate::shadow::windows_bar_mb();
+                    tracing::info!(
+                        "vram_breakdown (MB): tex={}/{} tex_small={}/{} card_pool={}/{} card_trimmed={} windows_bar={}",
+                        ps.tex_total_mb,
+                        ps.tex_free_mb,
+                        ps.tex_small_total_mb,
+                        ps.tex_small_free_mb,
+                        ps.card_pool_total_mb,
+                        ps.card_pool_free_mb,
+                        ps.card_pool_trimmed_slabs,
+                        wb,
+                    );
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -11617,6 +11659,9 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
+                if let Some(b) = &buffer {
+                    crate::pool::card_buffer_freed(b);
+                }
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
             }

@@ -200,6 +200,14 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_POOL_REUSE_CAPPED`: allow reusing free ranges in already-allocated
+/// `TEXTURES` / `TEXTURES_SMALL` blocks while `vram_capped` is active, without
+/// allocating new D3D12 heaps (enabled by default; `0` disables).
+pub(crate) fn reuse_capped_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_REUSE_CAPPED").is_none_or(|v| v != "0"))
+}
+
 fn best_fit_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_BEST_FIT").is_some_and(|v| v == "1"))
@@ -392,6 +400,17 @@ impl<B: Clone> Pool<B> {
         self.block_size_override.unwrap_or_else(block_bytes)
     }
 
+    fn vram_bytes(&self) -> (u64, u64) {
+        let block_sz = self.block_size();
+        let mut total = 0u64;
+        let mut free = 0u64;
+        for block in self.blocks.iter().flatten() {
+            total += block_sz;
+            free += block.free.free_bytes();
+        }
+        (total, free)
+    }
+
     fn best_fit_pick(&self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64, u64, u64)> {
         // Best-fit across ripe blocks (never counting resting pieces, which
         // remain outside `block.free` until `REST` elapses), stopping on exact
@@ -431,6 +450,20 @@ impl<B: Clone> Pool<B> {
         align: u64,
         now: u64,
         ripe: Ripe,
+        make: impl FnMut() -> Option<B>,
+    ) -> Option<(Piece, B, bool)> {
+        self.take_ripe_with_grow(len, align, now, ripe, true, make)
+    }
+
+    /// [`Pool::take_ripe`], optionally forbidding new block creation and
+    /// `RIPE_BLOCKS` pre-allocation when `allow_grow` is `false`.
+    fn take_ripe_with_grow(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        allow_grow: bool,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
@@ -464,6 +497,9 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
+                if !allow_grow {
+                    return None;
+                }
                 let memory = self.grow(now, &mut make)?;
                 let i = self.add(memory, ripe.started);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
@@ -476,11 +512,13 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(block_size)).count();
-            if empty < ripe.ahead
-                && let Some(memory) = self.grow(now, &mut make)
-            {
-                self.add(memory, ripe.started);
+            if allow_grow {
+                let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(block_size)).count();
+                if empty < ripe.ahead
+                    && let Some(memory) = self.grow(now, &mut make)
+                {
+                    self.add(memory, ripe.started);
+                }
             }
         }
         let block = self.blocks[i].as_mut()?;
@@ -892,6 +930,22 @@ pub(crate) unsafe fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    // SAFETY: forwarded to [`texture_with_grow`].
+    unsafe { texture_with_grow(device, desc, state, true) }
+}
+
+/// Like [`texture`], but when `allow_grow` is `false` only allocates from free
+/// ranges of already-existing blocks (never creating a new D3D12 heap or
+/// pre-allocating `RIPE_BLOCKS`).
+///
+/// # Safety
+/// `desc` is a valid description.
+pub(crate) unsafe fn texture_with_grow(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    allow_grow: bool,
+) -> Option<ID3D12Resource> {
     if !on() {
         return None;
     }
@@ -914,27 +968,34 @@ pub(crate) unsafe fn texture(
     let pool = if small { &TEXTURES_SMALL } else { &TEXTURES };
     let blk_bytes = if small { SMALL_BLOCK_BYTES } else { block_bytes() };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: blk_bytes,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
-        }
-        heap
-    })?;
+    let (piece, heap, again) = lock(pool).take_ripe_with_grow(
+        info.SizeInBytes,
+        info.Alignment.max(1),
+        now(),
+        Ripe::now(),
+        allow_grow,
+        || {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: blk_bytes,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, "no block of texture memory");
+            }
+            if let Some(h) = &heap
+                && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+            {
+                tracing::warn!(error = %e, "a block of texture memory is not resident");
+                return None;
+            }
+            heap
+        },
+    )?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -991,15 +1052,27 @@ pub(crate) fn card_pool_on() -> bool {
     })
 }
 
+/// Whether empty 16 MiB slabs in `CARD_POOL` are trimmed back to D3D12
+/// (`VICTORY_CARD_POOL_TRIM`, enabled by default; `0`/`false`/`off`/`no` disables).
+pub(crate) fn card_pool_trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_CARD_POOL_TRIM") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Err(_) => true,
+    })
+}
+
 struct CardSlab<H> {
     heap: H,
     next_offset: u64,
     free: Vec<(u64, u64)>,
+    live_allocs: usize,
+    empty_since_ms: Option<u64>,
 }
 
 struct CardSlabAlloc<H> {
     slab_bytes: u64,
-    slabs: Vec<CardSlab<H>>,
+    slabs: Vec<Option<CardSlab<H>>>,
 }
 
 impl<H> CardSlabAlloc<H> {
@@ -1016,38 +1089,111 @@ impl<H> CardSlabAlloc<H> {
             return None;
         }
         // First try to reuse a fence-safe retired slice from any slab.
-        for (slab_idx, slab) in self.slabs.iter_mut().enumerate() {
+        for (slab_idx, slot) in self.slabs.iter_mut().enumerate() {
+            let Some(slab) = slot.as_mut() else {
+                continue;
+            };
             if let Some(pos) = slab.free.iter().position(|&(_, len)| len >= aligned) {
                 let (offset, len) = slab.free.swap_remove(pos);
                 if len > aligned {
                     slab.free.push((offset + aligned, len - aligned));
                 }
+                slab.live_allocs += 1;
+                slab.empty_since_ms = None;
                 return Some((slab_idx, offset, aligned));
             }
         }
         // Next try bump-allocating from an existing slab.
-        for (slab_idx, slab) in self.slabs.iter_mut().enumerate() {
+        for (slab_idx, slot) in self.slabs.iter_mut().enumerate() {
+            let Some(slab) = slot.as_mut() else {
+                continue;
+            };
             if slab.next_offset + aligned <= self.slab_bytes {
                 let offset = slab.next_offset;
                 slab.next_offset += aligned;
+                slab.live_allocs += 1;
+                slab.empty_since_ms = None;
                 return Some((slab_idx, offset, aligned));
             }
         }
-        // Allocate a new slab.
+        // Allocate a new slab, reusing any previously trimmed slot.
         let heap = make_slab()?;
-        let slab_idx = self.slabs.len();
-        self.slabs.push(CardSlab {
+        let new_slab = CardSlab {
             heap,
             next_offset: aligned,
             free: Vec::new(),
-        });
-        Some((slab_idx, 0, aligned))
+            live_allocs: 1,
+            empty_since_ms: None,
+        };
+        if let Some(slab_idx) = self.slabs.iter().position(|s| s.is_none()) {
+            self.slabs[slab_idx] = Some(new_slab);
+            Some((slab_idx, 0, aligned))
+        } else {
+            let slab_idx = self.slabs.len();
+            self.slabs.push(Some(new_slab));
+            Some((slab_idx, 0, aligned))
+        }
     }
 
-    fn free(&mut self, slab_idx: usize, offset: u64, aligned: u64) {
-        if let Some(slab) = self.slabs.get_mut(slab_idx) {
-            slab.free.push((offset, aligned));
+    fn free(&mut self, slab_idx: usize, offset: u64, aligned: u64, now_ms: u64) {
+        if let Some(Some(slab)) = self.slabs.get_mut(slab_idx) {
+            slab.live_allocs = slab.live_allocs.saturating_sub(1);
+            if slab.live_allocs == 0 {
+                slab.next_offset = 0;
+                slab.free.clear();
+                slab.empty_since_ms = Some(now_ms);
+            } else {
+                slab.free.push((offset, aligned));
+            }
         }
+    }
+
+    fn trim(&mut self, now_ms: u64, under_pressure: bool) -> Vec<H> {
+        let min_age_ms = if under_pressure { 1_000 } else { 2_500 };
+        let keep_spares = if under_pressure { 0 } else { 1 };
+        let mut kept_empty = 0usize;
+        // Count empty slabs that are not yet old enough to trim as spares.
+        for slab in self.slabs.iter().flatten() {
+            if slab.live_allocs == 0
+                && let Some(since) = slab.empty_since_ms
+                && now_ms.saturating_sub(since) < min_age_ms
+            {
+                kept_empty += 1;
+            }
+        }
+        let mut dropped = Vec::new();
+        for slot in &mut self.slabs {
+            let should_drop = match slot.as_ref() {
+                Some(slab) if slab.live_allocs == 0 => match slab.empty_since_ms {
+                    Some(since) if now_ms.saturating_sub(since) >= min_age_ms => {
+                        if kept_empty < keep_spares {
+                            kept_empty += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if should_drop && let Some(slab) = slot.take() {
+                dropped.push(slab.heap);
+            }
+        }
+        dropped
+    }
+
+    fn vram_bytes(&self) -> (u64, u64) {
+        let mut total = 0u64;
+        let mut free = 0u64;
+        for slab in self.slabs.iter().flatten() {
+            total += self.slab_bytes;
+            let free_in_slab = self.slab_bytes.saturating_sub(slab.next_offset)
+                + slab.free.iter().map(|&(_, len)| len).sum::<u64>();
+            free += free_in_slab;
+        }
+        (total, free)
     }
 }
 
@@ -1058,6 +1204,7 @@ struct CardPoolState {
 
 static CARD_POOL: std::sync::OnceLock<Mutex<CardPoolState>> = std::sync::OnceLock::new();
 static CARD_POOL_LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static CARD_POOL_TRIMMED_SLABS: AtomicU64 = AtomicU64::new(0);
 
 fn card_pool() -> &'static Mutex<CardPoolState> {
     CARD_POOL.get_or_init(|| {
@@ -1066,6 +1213,68 @@ fn card_pool() -> &'static Mutex<CardPoolState> {
             live: std::collections::HashMap::new(),
         })
     })
+}
+
+/// Releases 100%-empty `CARD_POOL` slabs older than 2500 ms (or 1000 ms under
+/// pressure), keeping at most 1 spare (0 under pressure). `ID3D12Heap`s are
+/// dropped outside the `CARD_POOL` lock.
+pub(crate) fn trim_card_pool(under_pressure: bool) -> usize {
+    if !card_pool_on() || !card_pool_trim_on() {
+        return 0;
+    }
+    let Some(pool) = CARD_POOL.get() else {
+        return 0;
+    };
+    let dropped = {
+        let Ok(mut state) = pool.try_lock() else {
+            return 0;
+        };
+        state.alloc.trim(now(), under_pressure)
+    };
+    let count = dropped.len();
+    if count > 0 {
+        CARD_POOL_TRIMMED_SLABS.fetch_add(count as u64, Ordering::Relaxed);
+    }
+    drop(dropped);
+    count
+}
+
+/// Snapshot of pool VRAM usage in MiB, locking one pool mutex at a time.
+pub(crate) struct PoolVramStats {
+    pub(crate) tex_total_mb: u64,
+    pub(crate) tex_free_mb: u64,
+    pub(crate) tex_small_total_mb: u64,
+    pub(crate) tex_small_free_mb: u64,
+    pub(crate) card_pool_total_mb: u64,
+    pub(crate) card_pool_free_mb: u64,
+    pub(crate) card_pool_trimmed_slabs: u64,
+}
+
+pub(crate) fn vram_stats() -> PoolVramStats {
+    let (tex_total, tex_free) = {
+        let pool = lock(&TEXTURES);
+        pool.vram_bytes()
+    };
+    let (tex_small_total, tex_small_free) = {
+        let pool = lock(&TEXTURES_SMALL);
+        pool.vram_bytes()
+    };
+    let (card_total, card_free) = match CARD_POOL.get() {
+        Some(pool) => {
+            let state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            state.alloc.vram_bytes()
+        }
+        None => (0, 0),
+    };
+    PoolVramStats {
+        tex_total_mb: tex_total >> 20,
+        tex_free_mb: tex_free >> 20,
+        tex_small_total_mb: tex_small_total >> 20,
+        tex_small_free_mb: tex_small_free >> 20,
+        card_pool_total_mb: card_total >> 20,
+        card_pool_free_mb: card_free >> 20,
+        card_pool_trimmed_slabs: CARD_POOL_TRIMMED_SLABS.load(Ordering::Relaxed),
+    }
 }
 
 /// Suballocates a small `DEFAULT` buffer (`< 256 KiB`, aligned to 64 KiB) from
@@ -1091,7 +1300,7 @@ pub(crate) fn card_buffer(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> 
         unsafe { device.CreateHeap(&heap_desc, &mut heap) }.ok()?;
         heap
     })?;
-    let heap = state.alloc.slabs[slab_idx].heap.clone();
+    let heap = state.alloc.slabs[slab_idx].as_ref()?.heap.clone();
     drop(state);
 
     let mut made: Option<ID3D12Resource> = None;
@@ -1116,7 +1325,7 @@ pub(crate) fn card_buffer(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> 
         }
         _ => {
             let mut state = card_pool().lock().unwrap_or_else(|e| e.into_inner());
-            state.alloc.free(slab_idx, offset, aligned);
+            state.alloc.free(slab_idx, offset, aligned, now());
             None
         }
     }
@@ -1132,7 +1341,7 @@ pub(crate) fn card_buffer_freed(resource: &ID3D12Resource) {
     let mut state = card_pool().lock().unwrap_or_else(|e| e.into_inner());
     if let Some((slab_idx, offset, aligned)) = state.live.remove(&key) {
         CARD_POOL_LIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
-        state.alloc.free(slab_idx, offset, aligned);
+        state.alloc.free(slab_idx, offset, aligned, now());
     }
 }
 
@@ -1164,12 +1373,78 @@ mod tests {
         assert_eq!(next_id.get(), 2);
 
         // Freeing a slice allows fence-safe reuse without allocating a new slab.
-        alloc.free(b.0, b.1, b.2);
+        alloc.free(b.0, b.1, b.2, 100);
         let e = alloc.alloc(4096, &mut make).unwrap();
         assert_eq!(e, (0, 64 << 10, 64 << 10));
         let f = alloc.alloc(4096, &mut make).unwrap();
         assert_eq!(f, (0, 128 << 10, 64 << 10));
         assert_eq!(next_id.get(), 2);
+    }
+
+    #[test]
+    fn card_pool_trims_empty_slabs_respecting_age_and_pressure() {
+        let mut alloc: CardSlabAlloc<u32> = CardSlabAlloc::new(128 << 10);
+        let next_id = std::cell::Cell::new(0u32);
+        let mut make = || {
+            let id = next_id.get() + 1;
+            next_id.set(id);
+            Some(id)
+        };
+        // Fill two slabs.
+        let s0 = alloc.alloc(128 << 10, &mut make).unwrap();
+        let s1 = alloc.alloc(128 << 10, &mut make).unwrap();
+        assert_eq!(alloc.vram_bytes(), (256 << 10, 0));
+
+        // Free both slabs at t=1000 ms.
+        alloc.free(s0.0, s0.1, s0.2, 1_000);
+        alloc.free(s1.0, s1.1, s1.2, 1_000);
+        assert_eq!(alloc.vram_bytes(), (256 << 10, 256 << 10));
+
+        // Before 2500 ms (not under pressure): nothing trimmed.
+        assert!(alloc.trim(3_499, false).is_empty());
+
+        // At >= 2500 ms (not under pressure): trims 1 slab, keeps 1 spare.
+        let trimmed = alloc.trim(3_500, false);
+        assert_eq!(trimmed.len(), 1);
+        assert_eq!(alloc.vram_bytes(), (128 << 10, 128 << 10));
+
+        // Under pressure at >= 1000 ms: trims remaining spare (keeps 0).
+        let trimmed_pressure = alloc.trim(3_500, true);
+        assert_eq!(trimmed_pressure.len(), 1);
+        assert_eq!(alloc.vram_bytes(), (0, 0));
+    }
+
+    #[test]
+    fn card_pool_freed_slice_allows_trim_to_release_empty_slab() {
+        let mut alloc: CardSlabAlloc<u32> = CardSlabAlloc::new(128 << 10);
+        let mut live: std::collections::HashMap<usize, (usize, u64, u64)> =
+            std::collections::HashMap::new();
+        let next_id = std::cell::Cell::new(0u32);
+        let mut make = || {
+            let id = next_id.get() + 1;
+            next_id.set(id);
+            Some(id)
+        };
+
+        // Simulate allocating a small (< 256 KiB) buffer tracked in `live`.
+        let key: usize = 0xDEAD_BEEF;
+        let slice = alloc.alloc(64 << 10, &mut make).unwrap();
+        live.insert(key, slice);
+        assert_eq!(alloc.vram_bytes(), (128 << 10, 64 << 10));
+
+        // While the buffer is still live (e.g. leaked outside retire_resource),
+        // trim cannot release the slab even under pressure.
+        assert!(alloc.trim(10_000, true).is_empty());
+
+        // Freeing the buffer (mirroring `card_buffer_freed`) returns the slice
+        // and marks the slab empty so `trim` releases it.
+        let (slab_idx, offset, aligned) = live.remove(&key).unwrap();
+        alloc.free(slab_idx, offset, aligned, 10_000);
+        assert_eq!(alloc.vram_bytes(), (128 << 10, 128 << 10));
+
+        let trimmed = alloc.trim(11_000, true);
+        assert_eq!(trimmed, vec![1]);
+        assert_eq!(alloc.vram_bytes(), (0, 0));
     }
 
     #[test]
@@ -1488,5 +1763,38 @@ mod tests {
         let (chosen, _, hole_size, _) = pool.best_fit_pick(256 << 10, 65536, Ripe::ALL).unwrap();
         assert_eq!(hole_size, 512 << 10);
         assert_eq!(chosen, 1);
+    }
+
+    #[test]
+    fn take_ripe_without_grow_reuses_existing_and_returns_none_when_full() {
+        let block_size = 4 << 20;
+        let mut pool = Pool::<u64>::new_with_block(64, block_size);
+        let made = std::cell::Cell::new(0u64);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let ripe = Ripe { started: 0, finished: 0, ahead: 2 };
+
+        // Empty pool with allow_grow = false returns None and does not call make.
+        assert!(pool.take_ripe_with_grow(1 << 20, 65536, 0, ripe, false, make).is_none());
+        assert_eq!(made.get(), 0);
+        assert_eq!(pool.blocks(), 0);
+
+        // Seed one block directly (2 MiB used, 2 MiB free).
+        let mut free = Ranges::new(block_size);
+        let _first = free.take(2 << 20, 65536).unwrap();
+        pool.blocks.push(Some(Block { memory: 1, free, used_to: 2 << 20, made: 0, since: 0 }));
+
+        // Fits in existing block: succeeds without growing or pre-allocating RIPE_BLOCKS.
+        let (p, mem, _) = pool.take_ripe_with_grow(2 << 20, 65536, 0, ripe, false, make).unwrap();
+        assert_eq!((p.block, mem), (0, 1));
+        assert_eq!(made.get(), 0);
+        assert_eq!(pool.blocks(), 1);
+
+        // Existing block is now full: allow_grow = false returns None instead of allocating a new block.
+        assert!(pool.take_ripe_with_grow(1 << 20, 65536, 0, ripe, false, make).is_none());
+        assert_eq!(made.get(), 0);
+        assert_eq!(pool.blocks(), 1);
     }
 }

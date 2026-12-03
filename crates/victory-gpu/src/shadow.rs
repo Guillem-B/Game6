@@ -601,6 +601,11 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Current `WINDOWS_BAR` (`GPU_UPLOAD`) mapped window usage, in MiB.
+pub(crate) fn windows_bar_mb() -> u64 {
+    WINDOW_MAPPED_BYTES.load(Ordering::Relaxed) >> 20
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -609,8 +614,13 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+    let memory = host.video_memory();
+    if crate::residency::vram_capped(memory) {
+        return None;
+    }
+    if let Some([budget, used, ..]) = memory
+        && (used + size > budget / 10 * 8
+            || used + size > crate::residency::vram_effective_budget(budget))
     {
         return None;
     }
@@ -2886,9 +2896,11 @@ impl Drop for Shadow {
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
-            if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+            if let Some(before) = card.before.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+                crate::host::retire_resource(before);
             }
+            crate::host::retire_resource(self.buffer.clone());
         }
     }
 }

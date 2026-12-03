@@ -388,6 +388,9 @@ pub(crate) struct Twin {
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(through) = self.through.take() {
+            crate::host::retire_resource(through);
+        }
     }
 }
 
@@ -1887,7 +1890,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         return filled < limit;
     }
     if crate::residency::vram_capped(memory) {
-        return false;
+        let can_reuse_pool = crate::pool::reuse_capped_on()
+            && memory.is_some_and(|[budget, used, ..]| {
+                let pool_room = crate::pool::texture_room();
+                pool_room > 0
+                    && used.saturating_sub(pool_room) < crate::residency::vram_effective_budget(budget)
+            });
+        if !can_reuse_pool {
+            return false;
+        }
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
@@ -2800,19 +2811,26 @@ fn host_texture_as(
         && clear_value.is_none()
         && texture_layout(desc)
             .is_some_and(|t| t.planes.iter().all(|p| !p.layout.desc.swizzle.xor()))
+    {
+        let capped = crate::residency::vram_capped_lately();
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
-            crate::pool::texture(
+        if let Some(t) = unsafe {
+            crate::pool::texture_with_grow(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
+                !capped,
             )
+        } {
+            crate::host::name(&t, || {
+                format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
+            });
+            return Some((t, true));
         }
-    {
-        crate::host::name(&t, || {
-            format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
-        });
-        return Some((t, true));
+        if capped && !reserved {
+            crate::diag_22_7::note_tex_skip(crate::diag_22_7::TexSkip::VramCapBlocked);
+            return None;
+        }
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {

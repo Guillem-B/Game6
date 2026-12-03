@@ -175,7 +175,7 @@ try {
             @{ Title = 'FRONT COPY PROFILE';      Pattern = 'front copy profile per frame';                                           Tail = 10 }
             @{ Title = 'BIND PROFILE & THIN';     Pattern = 'bind profile per frame|list calls translated by threads of ours';        Tail = 12 }
             @{ Title = 'RT STAMPS';               Pattern = 'rt stamps per frame';                                                    Tail = 10 }
-            @{ Title = 'MEMORY / VRAM / SHARED';  Pattern = 'title memory by address:|shared breakdown|vram_used_mb|pool_free_mb';    Tail = 10 }
+            @{ Title = 'MEMORY / VRAM / SHARED';  Pattern = 'title memory by address:|shared breakdown|vram_used_mb|pool_free_mb|vram_breakdown';    Tail = 10 }
             @{ Title = 'DIAG 22.7';               Pattern = 'diag_22_7:';                                                             Tail = 10 }
             @{ Title = 'BINK';                    Pattern = 'SKIP_BINK|\.bk2|\.bik';                                                  Tail = 15 }
             @{ Title = 'HOST SUMMARY & DROPS';    Pattern = 'textures picked by index|dropped .* indirect';                           Tail = 6 }
