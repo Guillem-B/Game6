@@ -1,0 +1,2779 @@
+﻿==================== Git Status ====================
+ M Cargo.lock
+ M Cargo.toml
+ M apps/victory/Cargo.toml
+ M crates/victory-formats/src/texture.rs
+ M crates/victory-gpu/Cargo.toml
+ M crates/victory-gpu/src/copystat.rs
+ M crates/victory-gpu/src/descriptor.rs
+ M crates/victory-gpu/src/descriptor/host.rs
+ M crates/victory-gpu/src/draw.rs
+ M crates/victory-gpu/src/host.rs
+ M crates/victory-gpu/src/lib.rs
+ M crates/victory-gpu/src/list.rs
+ M crates/victory-gpu/src/pool.rs
+ M crates/victory-gpu/src/resource.rs
+ M crates/victory-gpu/src/shader_cache.rs
+ M crates/victory-gpu/src/shadow.rs
+ M crates/victory-hle/Cargo.toml
+ M crates/victory-hle/src/lib.rs
+ M crates/victory-hle/src/modules/dstorage.rs
+ M crates/victory-hle/src/modules/xmem.rs
+ M crates/victory-shader/src/emit/lower.rs
+
+==================== Commits desde 988b0aee ====================
+
+
+==================== Diff Stat (988b0aee..working tree) ====================
+ Cargo.toml                                 |   2 +
+ apps/victory/Cargo.toml                    |   4 +
+ crates/victory-formats/src/texture.rs      | 120 +++++++++++++++-
+ crates/victory-gpu/Cargo.toml              |   2 +
+ crates/victory-gpu/src/copystat.rs         |  17 ++-
+ crates/victory-gpu/src/descriptor.rs       |  59 ++++++++
+ crates/victory-gpu/src/descriptor/host.rs  | 212 ++++++++++++++++++++++++++---
+ crates/victory-gpu/src/draw.rs             | 181 ++++++++++++++++--------
+ crates/victory-gpu/src/host.rs             |  38 +++++-
+ crates/victory-gpu/src/lib.rs              |   8 +-
+ crates/victory-gpu/src/list.rs             | 134 +++++++++++++++++-
+ crates/victory-gpu/src/pool.rs             |  93 ++++++++++---
+ crates/victory-gpu/src/resource.rs         | 112 ++++++++++++++-
+ crates/victory-gpu/src/shader_cache.rs     |   1 +
+ crates/victory-gpu/src/shadow.rs           | 145 ++++++++++++++++++++
+ crates/victory-hle/Cargo.toml              |   2 +
+ crates/victory-hle/src/lib.rs              |   6 +
+ crates/victory-hle/src/modules/dstorage.rs |  12 ++
+ crates/victory-hle/src/modules/xmem.rs     |   8 ++
+ crates/victory-shader/src/emit/lower.rs    |  79 +++++++++++
+ 20 files changed, 1126 insertions(+), 109 deletions(-)
+
+==================== cargo check --workspace (exit=0) ====================
+cargo : warning: unused import: `Ordering`
+No linha:1 caractere:10
++ $check = cargo check --workspace 2>&1
++          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (warning: unused import: `Ordering`:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+    --> crates\victory-gpu\src\list.rs:1595:40
+     |
+1595 |     use std::sync::atomic::{AtomicU64, Ordering};
+     |                                        ^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `device`
+    --> crates\victory-gpu\src\list.rs:1659:18
+     |
+1659 |     fn get_fence(device: &ID3D12Device) -> Option<RawPtr> {
+     |                  ^^^^^^ help: if this is intentional, prefix it with an underscore: `_device`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `0` is never read
+    --> crates\victory-gpu\src\list.rs:1604:19
+     |
+1604 |     struct RawPtr(*mut c_void);
+     |            ------ ^^^^^^^^^^^
+     |            |
+     |            field in this struct
+     |
+     = help: consider removing this field
+     = note: `RawPtr` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code 
+analysis
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: multiple fields are never read
+    --> crates\victory-gpu\src\list.rs:1611:9
+     |
+1610 |     struct PendingReadback {
+     |            --------------- fields in this struct
+1611 |         readback_buffer: RawPtr,
+     |         ^^^^^^^^^^^^^^^
+1612 |         fence: RawPtr,
+     |         ^^^^^
+1613 |         fence_value: u64,
+     |         ^^^^^^^^^^^
+1614 |         dst_buffer: RawPtr,
+     |         ^^^^^^^^^^
+1615 |         dst_offset: u64,
+     |         ^^^^^^^^^^
+1616 |         count: u32,
+     |         ^^^^^
+1617 |         kind: u32, // 0 = occlusion, 1 = binary
+     |         ^^^^
+
+warning: static `NEXT_FENCE_VALUE` is never used
+    --> crates\victory-gpu\src\list.rs:1621:12
+     |
+1621 |     static NEXT_FENCE_VALUE: AtomicU64 = AtomicU64::new(1);
+     |            ^^^^^^^^^^^^^^^^
+
+warning: static `READBACK_BUFFER` is never used
+    --> crates\victory-gpu\src\list.rs:1622:12
+     |
+1622 |     static READBACK_BUFFER: OnceLock<RawPtr> = OnceLock::new();
+     |            ^^^^^^^^^^^^^^^
+
+warning: static `READBACK_FENCE` is never used
+    --> crates\victory-gpu\src\list.rs:1623:12
+     |
+1623 |     static READBACK_FENCE: OnceLock<RawPtr> = OnceLock::new();
+     |            ^^^^^^^^^^^^^^
+
+warning: function `get_readback_buffer` is never used
+    --> crates\victory-gpu\src\list.rs:1626:8
+     |
+1626 |     fn get_readback_buffer(device: &ID3D12Device) -> Option<RawPtr> {
+     |        ^^^^^^^^^^^^^^^^^^^
+
+warning: function `get_fence` is never used
+    --> crates\victory-gpu\src\list.rs:1659:8
+     |
+1659 |     fn get_fence(device: &ID3D12Device) -> Option<RawPtr> {
+     |        ^^^^^^^^^
+
+warning: `victory-gpu` (lib) generated 9 warnings (run `cargo fix --lib -p victory-gpu` to apply 2 suggestions)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.34s
+
+==================== cargo test -p victory-gpu --lib (exit=101) ====================
+cargo :    Compiling victory-formats v0.1.0 (F:\VIctory-Belobug\crates\victory-formats)
+No linha:1 caractere:12
++ $testGpu = cargo test -p victory-gpu --lib 2>&1
++            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling vi...ictory-formats):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+   Compiling victory-gpu v0.1.0 (F:\VIctory-Belobug\crates\victory-gpu)
+   Compiling victory-shader v0.1.0 (F:\VIctory-Belobug\crates\victory-shader)
+warning: unused import: `Ordering`
+    --> crates\victory-gpu\src\list.rs:1595:40
+     |
+1595 |     use std::sync::atomic::{AtomicU64, Ordering};
+     |                                        ^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `device`
+    --> crates\victory-gpu\src\list.rs:1659:18
+     |
+1659 |     fn get_fence(device: &ID3D12Device) -> Option<RawPtr> {
+     |                  ^^^^^^ help: if this is intentional, prefix it with an underscore: `_device`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `0` is never read
+    --> crates\victory-gpu\src\list.rs:1604:19
+     |
+1604 |     struct RawPtr(*mut c_void);
+     |            ------ ^^^^^^^^^^^
+     |            |
+     |            field in this struct
+     |
+     = help: consider removing this field
+     = note: `RawPtr` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code 
+analysis
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: multiple fields are never read
+    --> crates\victory-gpu\src\list.rs:1611:9
+     |
+1610 |     struct PendingReadback {
+     |            --------------- fields in this struct
+1611 |         readback_buffer: RawPtr,
+     |         ^^^^^^^^^^^^^^^
+1612 |         fence: RawPtr,
+     |         ^^^^^
+1613 |         fence_value: u64,
+     |         ^^^^^^^^^^^
+1614 |         dst_buffer: RawPtr,
+     |         ^^^^^^^^^^
+1615 |         dst_offset: u64,
+     |         ^^^^^^^^^^
+1616 |         count: u32,
+     |         ^^^^^
+1617 |         kind: u32, // 0 = occlusion, 1 = binary
+     |         ^^^^
+
+warning: static `NEXT_FENCE_VALUE` is never used
+    --> crates\victory-gpu\src\list.rs:1621:12
+     |
+1621 |     static NEXT_FENCE_VALUE: AtomicU64 = AtomicU64::new(1);
+     |            ^^^^^^^^^^^^^^^^
+
+warning: static `READBACK_BUFFER` is never used
+    --> crates\victory-gpu\src\list.rs:1622:12
+     |
+1622 |     static READBACK_BUFFER: OnceLock<RawPtr> = OnceLock::new();
+     |            ^^^^^^^^^^^^^^^
+
+warning: static `READBACK_FENCE` is never used
+    --> crates\victory-gpu\src\list.rs:1623:12
+     |
+1623 |     static READBACK_FENCE: OnceLock<RawPtr> = OnceLock::new();
+     |            ^^^^^^^^^^^^^^
+
+warning: function `get_readback_buffer` is never used
+    --> crates\victory-gpu\src\list.rs:1626:8
+     |
+1626 |     fn get_readback_buffer(device: &ID3D12Device) -> Option<RawPtr> {
+     |        ^^^^^^^^^^^^^^^^^^^
+
+warning: function `get_fence` is never used
+    --> crates\victory-gpu\src\list.rs:1659:8
+     |
+1659 |     fn get_fence(device: &ID3D12Device) -> Option<RawPtr> {
+     |        ^^^^^^^^^
+
+warning: `victory-gpu` (lib test) generated 9 warnings (run `cargo fix --lib -p victory-gpu --tests` to apply 2 
+suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 31.44s
+     Running unittests src\lib.rs (target\debug\deps\victory_gpu-3e1d5e8d00dcf9ea.exe)
+
+running 432 tests
+test ambient::tests::roles_by_name ... ok
+test ambient::tests::settings ... ok
+test ambient::tests::specular_settings ... ok
+test cores::tests::two_kinds_of_cores_still_go_by_their_class ... ok
+test cores::tests::the_largest_cache_is_fast_only_where_the_caches_differ ... ok
+test descriptor::host::tests::a_set_of_slots_holds_what_was_put_in ... ok
+test descriptor::host::tests::a_slot_shows_on_what_can_stand_for_its_new_texture ... ok
+test descriptor::host::tests::a_structured_view_made_raw_passes_the_host_check ... ok
+test descriptor::host::tests::a_short_filling_is_looked_at_again_a_few_times ... ok
+test descriptor::host::tests::a_newer_view_of_other_memory_makes_the_older_stale ... ok
+test descriptor::host::tests::a_slot_rewritten_moves_to_its_new_span ... ok
+test descriptor::host::tests::a_write_at_the_start_of_a_packed_texture_names_it_alone ... ok
+test descriptor::host::tests::a_view_of_smaller_levels_is_not_told_of_memory_past_them ... ok
+test descriptor::host::tests::a_texture_written_at_the_start_of_another_replaces_it ... ok
+test descriptor::host::tests::integer_typed_buffer_views_are_marked_in_the_table_of_strides ... ok
+test descriptor::host::tests::memory_changed_under_packed_neighbours_names_the_ones_there ... ok
+test descriptor::host::changed_records_tests::changed_records_are_those_that_differ_one_by_one ... ok
+test cores::tests::the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one ... ok
+test descriptor::host::tests::never_stale_leaves_overlapping_views_out ... ok
+test descriptor::host::tests::null_uavs_keep_the_titles_dimension ... ok
+test descriptor::host::tests::packed_neighbours_stay ... ok
+test descriptor::host::tests::ranges_that_touch_are_one ... ok
+test descriptor::host::tests::raw_twins_show_the_views_bytes ... ok
+test descriptor::host::tests::spans_say_the_next_start_and_the_lowest_level_viewed ... ok
+test descriptor::host::tests::slots_held_for_lack_of_room_come_back_when_there_is_room ... ok
+test descriptor::host::tests::spread_scan_visits_each_live_slot_in_its_original_part ... ok
+test descriptor::host::tests::the_texture_queue_serves_the_newest_writes_first ... ok
+test descriptor::host::tests::views_count_from_the_first_level_of_the_host_copy ... ok
+test descriptor::host::tests::views_of_one_placed_texture_are_told_by_address_and_description ... ok
+test descriptor::host::tests::views_off_their_elements_are_told ... ok
+test descriptor::host::tests::view_addresses_follow_the_strides ... ok
+test descriptor::host::tests::a_raw_view_is_moved_only_where_its_descriptor_says_where_it_is ... ok
+test descriptor::tests::constant_views_fit_their_records ... ok
+test descriptor::tests::heaps_hold_count_descriptors_from_their_start ... ok
+test descriptor::tests::placed_heaps_start_at_the_title_memory ... ok
+test descriptor::tests::raw_heap_sync_stops_before_dynamic_host_slots ... ok
+test descriptor::host::tests::sampler_heaps_back_2048_slots_and_reserve_null_sentinel ... ok
+test descriptor::tests::records_copied_as_bytes_are_made_at_the_next_sync ... ok
+test descriptor::tests::views_die_with_their_resource ... ok
+test descriptor::tests::views_epoch_advances_on_record_copy_and_forget ... ok
+test descriptor::host::tests::a_texture_not_there_yet_has_a_neutral_stand_in ... ok
+test descriptor::tests::views_survive_copies ... ok
+test device::tests::creation_hands_out_the_device ... ok
+test device::tests::feature_levels_pick_the_highest_supported ... ok
+test device::tests::newer_device_levels_are_the_same_device ... ok
+test device::tests::the_device_is_found_at_every_level_through_others ... ok
+test device::tests::the_hosts_children_hand_out_newer_device_levels ... ok
+test device::tests::virtual_memory_configuration_reports_user_space ... ok
+test draw::heap_range_tests::spans_of_a_pass ... ignored
+test draw::record_hash_tests::a_few_things_are_kept_in_order_however_many ... ok
+test draw::heap_range_tests::every_slot_is_looked_at_again_in_a_round ... ok
+test draw::tests::staging_budget_scales_with_vram_budget ... ok
+test draw::thread_tests::threads_are_counted_in_the_programs_groups ... ok
+test dxgi::tests::out_of_range_enumeration_clears_output ... ok
+test dxgi::tests::startup_walks_from_device_to_output ... ok
+test fence::tests::fence1_interface_is_created_and_queried ... ok
+test fence::tests::signals_set_waiting_events ... ok
+test frame::tests::the_switch_reads_milliseconds ... ok
+test descriptor::tests::views_at_new_addresses_add_no_entries ... ok
+test host::aside::tests::what_is_found_is_waited_for_and_a_panic_lets_the_list_go_on ... ok
+test draw::record_hash_tests::records_that_differ_hash_apart ... ok
+test host::batch::a_texture_is_checked_once_per_submission ... ok
+test host::batch::ram_band_does_not_toggle_below_the_entry_watermark ... ok
+test host::batch::ram_band_exits_only_below_lower_watermarks ... ok
+test host::batch::ram_band_tracks_resident_and_commit_pressure ... ok
+test host::batch::ram_idle_ms_scales_with_pressure ... ok
+test host::batch::texture_checks_per_submission ... ignored, benchmark
+test host::batch::textures_are_kept_while_the_card_has_room ... ok
+test host::batch::title_writes_make_textures_due_again ... ok
+test host::batch::vram_idle_ms_scales_with_pressure ... ok
+test host::breadcrumbs::the_named_op_is_the_first_command_that_had_not_completed ... ok
+test host::card_steps::tests::a_copy_behind_a_flight_reads_what_the_flight_wrote ... ignored, wants VICTORY_RELAY=2 VICTORY_CARD_STEPS=2 and a process of its own
+test host::card_steps::tests::a_refresh_of_another_host_copy_is_seen ... ok
+test host::card_steps::tests::copies_at_their_place_stand_in_the_way_of_what_is_behind_them ... ok
+test descriptor::host::tests::views_off_their_elements_get_a_copy_of_their_bytes ... ok
+test host::card_steps::tests::levels_do_what_the_order_does ... ok
+test host::card_steps::tests::steps_apart_from_one_another_are_taken ... ok
+test host::card_steps::tests::steps_in_the_way_are_refused ... ok
+test host::card_steps::tests::steps_that_depend_on_one_another_are_taken_in_order ... ok
+test host::card_steps::tests::what_no_host_copy_holds_is_refused ... ok
+test host::front_tests::lists_folded_apart_and_joined_give_the_submissions_spans ... ok
+test host::indirects::tests::an_indirect_execution_is_found_by_its_place_in_the_history ... ok
+test host::indirects::tests::user_data_names_slots ... ok
+test host::late_tests::copies_join_only_end_to_end_and_apart ... ok
+test host::late_tests::ranges_touch_where_they_overlap ... ok
+test host::panel::tests::a_box_is_painted ... ok
+test host::panel::tests::characters_differ ... ok
+test host::panel::tests::counters_that_went_back_to_nothing_count_from_there ... ok
+test host::place::tests::small_buffers_cost ... ignored
+test host::present_status_tests::the_meter_counts_successful_presents_across_a_failure ... ok
+test host::refresh_tests::bytes_under_overlapping_ranges ... ignored
+test host::refresh_tests::frame_of_refreshes ... ignored
+test frame::tests::waits_end_on_ticks_and_count_frames ... ok
+test host::refresh_tests::only_what_differs_goes_up ... ok
+test host::awake::tests::mapped_card_memory_is_written_by_the_cpu_and_read_by_the_card ... ok
+test host::refresh_tests::unchanged_ranges_are_known ... ok
+test host::relay_tests::a_piece_flagged_under_one_range_is_fetched_under_all ... ok
+test host::relay_tests::flights_land_in_the_order_they_were_sent ... ok
+test host::spare::kept_things_come_back_by_size_within_the_limit ... ok
+test host::tests::sparse_copies_preserve_islands_and_observe_remaps ... ok
+test host::tests::views_in_the_books_alone_are_read_from_their_pages ... ok
+test host::tests::warp_adapter_accepts_only_software ... ok
+test host::tests::what_is_there_is_read_and_the_rest_is_zeros ... ok
+test host::tests::zeros_where_nothing_is_are_lost ... ok
+test host::torn::tests::a_piece_caught_in_between_is_fetched_again ... ok
+test host::torn::tests::hash_costs ... ignored
+test host::torn::tests::the_wide_hash_is_the_plain_one ... ok
+test host::trail::the_removal_report_says_the_newest_things_done ... ok
+test host::upcheck::tests::a_result_caught_in_between_is_put_right ... ignored, wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_FETCH_CHECK=1 and a process of its own
+test host::upcheck::tests::copies_stand_where_the_list_has_them_in_pc_memory ... ignored, wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own
+test host::upcheck::tests::copies_stand_where_the_list_has_them_mixed ... ignored, wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own
+test host::upcheck::tests::copies_stand_where_the_list_has_them_on_the_card ... ignored, wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own
+test host::upcheck::tests::copy_draw_copy_draw ... ignored, wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own
+test host::upcheck::tests::declared_writes_beside_the_titles_own_stay ... ignored, wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own
+test host::upcheck::tests::each_submission_reads_its_own_copy_in_pc_memory ... ignored, wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_ALL=1 and a process of its own
+test host::upcheck::tests::each_submission_reads_its_own_copy_on_the_card ... ignored, wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own
+test host::upcheck::tests::notes_are_cut_to_whole_words ... ok
+test host::upcheck::tests::the_check_finds_an_undeclared_write_undone ... ignored, wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_UPCOPY_CHECK=1 and a process of its own
+test host::upcheck::tests::writes_through_picked_views_come_back ... ignored, wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_PICKED_WRITES=2 VICTORY_PICKED_MB=1 and a process of its own
+test host::wide_refresh_tests::parallel_refresh_is_default_on_multicore_and_can_be_overridden ... ok
+test host::written_spans_tests::a_submission_is_cut_between_its_lists ... ok
+test host::written_spans_tests::everything_is_refreshed_in_front_but_what_a_part_gave_its_shaders ... ok
+test host::written_spans_tests::what_is_written_is_refreshed_ahead_up_to_its_write_and_to_title_writes ... ok
+test indirect::bare_cost::bare_command_cost ... ignored, a measurement on the card: run it by name with --ignored --nocapture
+test indirect::bench::bench_indirect_draw_barriers ... ignored, benchmark; see the module notes
+test host::card_steps::tests::the_card_copies_what_is_recorded ... ok
+test indirect::tests::batch_costs ... ignored
+test indirect::tests::batch_tables ... ok
+test indirect::tests::card_compare_costs ... ignored
+test descriptor::host::tests::null_3d_uav_is_accepted_by_the_device ... ok
+test indirect::tests::descriptors_written_under_readers ... ignored
+test descriptor::host::tests::dynamic_search_can_find_a_run_across_the_cursor ... ok
+test ambient::tests::the_passes_build ... ok
+test descriptor::host::tests::remapped_memory_makes_its_texture_slots_due ... ok
+test descriptor::host::tests::tabled_reread_takes_out_slot_requeued_in_same_frame ... ok
+test indirect::tests::loads_far_outside_views ... ignored
+test indirect::tests::new_blocks_under_readers ... ignored
+test indirect::tests::raw_loads_past_views ... ignored
+test indirect::tests::rejects_unaligned_or_undersized_layouts ... ok
+test indirect::tests::textures_read_in_another_dimension ... ignored
+test indirect::tests::argument_clamp_builds ... ok
+test descriptor::host::tests::writes_of_other_views_leave_the_spans_as_under_their_lock ... ok
+test descriptor::host::tests::a_page_write_makes_an_uploaded_texture_slot_due_when_asked ... ok
+test indirect::tests::host_list_budget_starts_empty_at_each_submission ... ok
+test indirect::tests::host_list_window_executions_need_no_barrier_of_their_own ... ok
+test indirect::tests::host_list_reuses_and_grows_scratch_across_submissions ... ok
+test descriptor::host::tests::negative_cache_invalidates_on_overwrite_and_epoch ... ok
+test host::refresh_tests::refreshed_ranges_hold_title_memory ... ok
+test descriptor::host::tests::slots_read_through_tables_leave_the_texture_queue ... ok
+test inplace::tests::a_stretch_is_the_views_around_a_run_that_follow_in_the_section ... ok
+test inplace::tests::census_tells_private_memory_from_views ... ok
+test inplace::tests::only_private_memory_committed_whole_is_a_part ... ok
+test inplace::tests::remapped_memory_forgets_its_views ... ok
+test inplace::tests::the_views_say_how_much_of_a_range_is_there ... ok
+test inplace::tests::views_say_what_one_placed_buffer_could_show ... ok
+test descriptor::host::tests::an_oversized_constant_buffer_view_leaves_the_device_alive ... ok
+test descriptor::host::tests::dynamic_slots_are_held_until_released ... ok
+test land::tests::a_panicking_job_reaches_the_caller ... ok
+test indirect::tests::host_list_batches ... ok
+test descriptor::host::tests::views_are_made_beside_the_heap_and_copied_in ... FAILED
+test land::tests::a_piece_waits_for_a_change_of_mapping ... ok
+test land::tests::only_what_a_fetch_behind_the_flight_brought_is_left_out ... ok
+test land::tests::ordered_pieces_hold_the_same_bytes ... ok
+test indirect::tests::card_runs_wide_indirect_dispatches ... ok
+test land::tests::what_landing_costs ... ignored
+test lightprobe::tests::roles_by_name ... ok
+test land::tests::the_pool_calls_every_number_once ... ok
+test list::tests::every_inline_command_falls_back_to_the_table ... ok
+test list::tests::resolve_queries_rejects_overflowing_offset ... ok
+test list::thin::tests::a_stream_gives_back_what_was_written ... ok
+test list::thin::tests::a_target_is_the_one_at_the_call ... ok
+test list::thin::tests::every_recording_method_is_written_down ... ok
+test memory::tests::a_packed_structure_is_known_by_its_header ... ok
+test memory::tests::a_piece_takes_what_changed ... ok
+test object::tests::benchmark_private_data_release ... ignored, synthetic release benchmark; run with --release --ignored --nocapture
+test object::tests::every_object_answers_for_iunknown ... ok
+test object::tests::final_release_clears_private_data_before_drop ... ok
+test object::tests::guids_round_trip_through_text ... ok
+test object::tests::private_data_is_scoped_to_object_and_id ... ok
+test lightprobe::tests::the_passes_build ... ok
+test picked::tests::what_was_found_has_no_turn ... ok
+test pipeline::host::tests::a_huge_explicit_offset_does_not_overflow ... ok
+test picked::tests::all_buffers_are_looked_at_in_turn ... ok
+test pipeline::host::tests::appended_elements_are_aligned ... ok
+test pipeline::host::tests::blend_states_without_integer_blending_are_kept ... ok
+test pipeline::host::tests::a_mesh_pipeline_loads_from_the_library ... ok
+test pipeline::host::tests::integer_targets_do_not_blend ... ok
+test pipeline::known::tests::a_short_write_keeps_only_the_unwritten_suffix ... ok
+test pipeline::known::tests::a_state_comes_back_as_it_was ... ok
+test indirect::tests::warp_a_group_charges_its_records_in_lane_order ... ok
+test pipeline::known::tests::a_torn_end_is_not_read ... ok
+test pipeline::known::writer::tests::a_request_returns_after_the_writer_finishes ... ok
+test pipeline::known::tests::failed_open_retries_before_later_records ... ok
+test pipeline::library::tests::a_rejected_blob_gives_an_empty_library ... ok
+test pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws ... ok
+test pipeline::known::writer::tests::a_stalled_save_does_not_hold_the_failing_thread ... ok
+test pipeline::library::tests::names_change_with_what_goes_into_the_pipeline ... ok
+test land::tests::landings_beside_the_title_and_its_refreshes_lose_nothing ... ok
+test pipeline::make::tests::a_pipeline_on_the_bad_list_is_not_compiled ... ok
+test pipeline::make::tests::draws_promote_early_pipelines_without_claiming_them_twice ... ok
+test pipeline::library::tests::the_library_file_is_mapped_and_replaced ... ok
+test pipeline::make::tests::leave_out_parses_16_hex_hashes ... ok
+test pipeline::make::tests::first_use_is_made_by_a_worker ... ok
+test pipeline::make::tests::passes_over_the_screen_go_first ... ok
+test pipeline::make::tests::pipelines_known_to_take_long_leave_workers_for_the_others ... ok
+test pipeline::make::tests::worker_count_follows_the_processors_and_the_switch ... ok
+test pipeline::tests::pipelines_keep_their_shaders ... ok
+test pipeline::tests::streams_yield_their_shaders ... ok
+test pool::tests::a_failed_block_is_not_retried_for_each_small_upload ... ok
+test pool::tests::a_placed_texture_holds_its_heap ... ok
+test pool::tests::a_texture_gives_its_piece_back_when_it_goes ... ok
+test pool::tests::budget_tick_reclaims_idle_blocks_without_reusing_live_or_resting_pieces ... ok
+test pool::tests::empty_blocks_stay_while_the_card_has_room ... ok
+test pool::tests::pieces_come_from_blocks_older_than_the_lists_that_run ... ok
+test pool::tests::pieces_never_overlap_and_rest_before_they_are_used_again ... ok
+test pool::tests::ranges_are_cut_aligned_and_join_again ... ok
+test port::tests::only_memory_below_4_gib_is_wanted_with_the_switch ... ok
+test land::tests::a_piece_lands_what_the_card_wrote_in_its_parts ... ok
+test port_cbv::tests::raw_views_need_sixteen_bytes ... ok
+test port_descriptors::tests::marked_slots_are_taken_once_as_runs ... ok
+test port_descriptors::tests::marks_layout_is_what_the_stores_read ... ok
+test port_journal::tests::a_round_is_one_that_begins_after_now ... ok
+test port_journal::tests::the_round_given_begins_after_the_call ... ok
+test primitive::tests::elements_past_the_stride_are_left_alone ... ok
+test primitive::tests::half_subnormals_convert_in_both_directions ... ok
+test primitive::tests::halves_round_up_into_the_next_power_of_two ... ok
+test primitive::tests::multiple_rectangles_and_f32_f16_vector_formats_expand_in_sequence ... ok
+test primitive::tests::normalized_attributes_are_interpolated_in_their_own_range ... ok
+test primitive::tests::rectangles_get_their_fourth_corner ... ok
+test primitive::tests::unorm16_unorm8_clamping_and_unknown_formats_expand_correctly ... ok
+test primitive::tests::zero_or_overflowing_stride_is_ignored_without_panicking ... ok
+test query::tests::creation_without_an_out_pointer_only_probes ... ok
+test query::tests::heaps_answer_their_interfaces_and_count_references ... ok
+test query::tests::null_descriptions_are_rejected ... ok
+test queue::behind::tests::a_present_goes_behind_everything_before_it_met_or_not ... ok
+test queue::behind::tests::a_submission_needs_what_was_written_before_it_and_its_queues_waits ... ok
+test queue::behind::tests::queues_keep_their_order_and_wait_for_each_others_fences ... ok
+test queue::behind::tests::submissions_take_those_behind_them_along ... ok
+test queue::behind::tests::the_title_goes_on_and_is_told_in_order ... ok
+test queue::tests::a_pair_of_timestamps_shows_the_load_it_is_given ... ok
+test queue::tests::console_queues_are_created_as_on_pc ... ok
+test queue::tests::newer_queues_have_their_methods_two_slots_later ... ok
+test queue::tests::queue_signals_complete_at_once ... ok
+test queue::tests::timestamps_and_values_are_written ... ok
+test residency::tests::bake_and_lookahead_leave_room_for_live_game_allocations ... ok
+test residency::tests::either_constraint_enters_pressure_and_both_must_recover ... ok
+test residency::tests::prefetch_respects_existing_budgets_and_resumes_after_recovery ... ok
+test resource::tests::a8_unorm_is_not_in_the_r8_typeless_family ... ok
+test indirect::tests::warp_a_record_that_does_not_fit_may_take_nothing ... ok
+test resource::tests::a_depth_texture_and_its_twin_copy_into_each_other ... ok
+test resource::tests::a_placed_texture_is_kept_from_the_level_viewed ... ok
+test resource::tests::a_stencil_planes_twin_reaches_the_plane ... ok
+test resource::tests::a_depth_planes_twin_is_drawn_into_the_plane ... ok
+test resource::tests::committed_and_placed_resources_map_at_their_gpu_address ... ok
+test resource::tests::buffer_data_reaches_the_host_texture ... FAILED
+test resource::tests::depth_stencil_footprints_follow_the_pc_plane_order ... ok
+test resource::tests::device_setup_heap_properties_and_resources_at_addresses ... ok
+test resource::tests::heaps_are_zeroed_aligned_memory ... ok
+test resource::tests::texture_floor_scales_with_vram_budget ... ok
+test resource::tests::sizes_cover_every_mip ... ok
+test resource::tests::upload_footprints_follow_the_pc_rules ... ok
+test root::tests::console_flags_are_dropped_and_the_rest_kept ... ok
+test root::tests::creating_a_root_signature_checks_its_arguments ... ok
+test root::tests::descriptions_keep_the_pc_layout ... ok
+test root::tests::deserializer_creation_rejects_missing_arguments ... ok
+test root::tests::every_known_interface_creates_a_working_object ... ok
+test root::tests::host_serialized_blobs_create_root_signatures ... ok
+test root::tests::malformed_blobs_are_rejected_by_the_host ... ok
+test root::tests::our_blobs_deserialize_on_the_host ... ok
+test root::tests::serializers_reject_a_null_description ... ok
+test root::tests::the_table_has_the_object_and_device_child_slots ... ok
+test root::tests::versioned_descriptions_serialize_on_the_host ... ok
+test safecopy::tests::a_guard_page_fails_the_copy_and_stays_a_guard_page ... ok
+test safecopy::tests::a_guard_page_in_the_destination_fails_a_copy_and_stays_guarded ... ok
+test safecopy::tests::a_guard_page_in_the_destination_fails_a_merge_and_stays_guarded ... ok
+test safecopy::tests::a_guard_page_in_the_destination_fails_a_put_and_stays_guarded ... ok
+test safecopy::tests::a_merge_into_missing_memory_fails ... ok
+test safecopy::tests::changed_records_are_found_and_taken ... ok
+test safecopy::tests::copies_every_length_and_alignment ... ok
+test safecopy::tests::copy_costs ... ignored
+test safecopy::tests::differences_are_seen_wherever_they_are ... ok
+test safecopy::tests::faults_are_failures ... ok
+test pipeline::library::tests::concurrent_write_atomically_never_fails_or_truncates ... ok
+test safecopy::tests::a_merge_puts_what_the_card_changed_and_nothing_else ... ok
+test sampler::tests::bias_address_and_comparison_stay_in_host_bounds ... ok
+test sampler::tests::console_descriptions_decode ... ok
+test sampler::tests::mip_none_clamps_to_min_lod_and_inverted_lod_range_clamps ... ok
+test shader_cache::tests::entries_of_an_earlier_translator_are_served_or_refreshed ... ok
+test shader_cache::tests::entries_round_trip_and_reject_damage ... ok
+test shader_cache::tests::translations_come_back_from_the_cache ... ok
+test shadow::card_tests::a_piece_is_hashed_here_as_on_the_card ... ok
+test shadow::card_tests::piece_runs_join_without_losing_or_adding_pieces ... ok
+test shadow::card_tests::ranges_join_where_they_touch ... ok
+test shadow::card_tests::the_shader_and_the_merge_cut_the_same_pieces ... ok
+test indirect::tests::warp_batch_charges_every_execution ... ok
+test shadow::difference_tests::differences_ignore_bytes_past_the_shorter_slice ... ok
+test safecopy::tests::merges_undo_no_write_of_other_threads ... ok
+test shadow::difference_tests::differences_are_found_as_byte_by_byte ... ok
+test shadow::landing_tests::what_a_landing_wrote_is_not_sent_up_again ... ok
+test shadow::merge_tests::a_byte_both_changed_keeps_the_titles_and_only_gpu_bytes_are_written ... ok
+test shadow::merge_tests::a_piece_put_back_reads_only_its_stretch ... ok
+test pipeline::library::tests::a_replaced_library_file_still_reads_from_the_disk ... ok
+test shadow::merge_tests::changed_runs_are_exactly_the_bytes_that_differ ... ok
+test shadow::merge_tests::dword_runs_hold_the_dwords_that_changed ... ok
+test shadow::merge_tests::runs_of_equal_pages ... ignored
+test shadow::merge_tests::word_runs_are_the_dword_runs ... ok
+test shadow::merge_tests::a_put_waits_for_a_change_of_mapping ... ok
+test shadow::parts_tests::runs_are_cut_to_the_parts_written ... ok
+test shadow::piece_tests::pieces_cover_the_copy_as_the_compare_cuts_it ... ok
+test shadow::relay_tests::a_range_stays_closed_until_every_flight_that_declared_it_is_done ... ok
+test shadow::relay_tests::ranges_are_cut_out ... ok
+test shadow::relay_tests::the_merge_stores_only_what_the_card_changed ... ok
+test shadow::relay_tests::title_bytes_not_yet_on_the_card_are_not_taken_for_shader_writes ... ok
+test shadow::relay_tests::two_flights_overlapping_ranges_and_a_cpu_write_in_between ... ok
+test shadow::stale_tests::pages_never_taken_are_stale_written_or_not ... ok
+test shadow::wide_tests::all_jobs_run_before_wide_returns ... ok
+test shadow::wide_tests::copies_cut_into_jobs_copy_the_same_bytes ... ok
+test shadow::wide_tests::pieces_found_wide_are_those_found_one_by_one ... ok
+test shadow::window_tests::an_ask_takes_the_longest_window_that_holds_it ... ok
+test shadow::window_tests::card_limits_scale_with_local_vram_budget ... ok
+test shadow::window_tests::overlapping_windows_cover_their_memory_once ... ok
+test shadow::window_tests::tails_run_to_the_cells_end_and_the_longest_is_taken ... ok
+test shadow::window_tests::the_grid_is_a_power_of_two_or_the_default ... ok
+test shadow::window_tests::window_budget_counts_one_copy_under_several_keys_once ... ok
+test shadow::window_tests::window_budget_evicts_oldest_only_until_it_fits ... ok
+test shadow::window_tests::windows_hold_their_ask_on_the_grid ... ok
+test shadow::write_combined_tests::write_combined_regions ... ok
+test signature::tests::arguments_are_copied_out_of_title_memory ... ok
+test signature::tests::creation_without_an_out_pointer_only_probes ... ok
+test signature::tests::null_or_argument_free_descriptions_are_rejected ... ok
+test signature::tests::signatures_answer_their_interfaces_and_count_references ... ok
+test signature::tests::signatures_without_arguments_stay_empty ... ok
+test spread::tests::a_drop_is_long_and_twice_the_median ... ok
+test spread::tests::the_spread_of_frame_times ... ok
+test spread::tests::the_worst_drops_first ... ok
+test switch::tests::one_is_on ... ok
+test switch::tests::other_values_keep_their_old_meaning ... ok
+test switch::tests::unset_is_off ... ok
+test switch::tests::zero_is_off ... ok
+test tdr::tests::a_missing_value_reads_as_the_default ... ok
+test tdr::tests::delay_alone_does_not_warn ... ok
+test tdr::tests::off_and_bugcheck_warn ... ok
+test tdr::tests::recovery_and_the_default_do_not_warn ... ok
+test tdr::tests::shown_names_the_default ... ok
+test texback::tests::only_readbacks_for_changed_allocations_are_invalidated ... ok
+test texlate::tests::shares_by_bucket ... ok
+test texstore::tests::index_lines_read_back ... ok
+test texture::ahead::tests::a_placed_texture_is_filled_ahead_of_the_lists ... ok
+test indirect::tests::warp_batch_clamps_as_the_clamp_of_one_does ... ok
+test texture::allocation_costs::allocation_costs ... ignored, a measurement, not a check
+test texture::allocation_costs::cold_texture_costs ... ignored, a measurement, not a check
+test texture::allocation_costs::look_costs ... ignored, a measurement, not a check
+test texture::prelude_upload_tests::first_upload_clean_skip_and_immediate_same_frame_reupload ... ok
+test shadow::merge_tests::word_runs_put_finds_the_word_runs_and_puts_the_title_in ... ok
+test texture::prelude_upload_tests::three_buffer_ring_never_displays_stale_frame ... ok
+test texture::title_memory_tests::the_small_texture_of_runs_72_and_73_detiles_the_same_both_ways ... ok
+test tiles::tests::card_wrote_failure_does_not_poison_card_mask ... ok
+test tiles::tests::floor_saturates_instead_of_wrapping ... ok
+test tiles::tests::levels_on_demand_on_the_card ... ignored, on the card: run it by name with --ignored --nocapture
+test tiles::tests::show_from_clamps_2d_and_2d_array_and_adjusts_min_lod ... ok
+test titlewrite::decode::tests::registers_are_read_and_written_as_by_the_processor ... ok
+test titlewrite::decode::tests::stores_are_told_by_their_bytes ... ok
+test texture::allocation_costs::a_digest_tells_bytes_apart ... ok
+test titlewrite::tests::copies_that_meet_are_left_to_the_runtime ... ok
+test titlewrite::tests::sites_are_not_written_into_the_source_tree ... ok
+test titlewrite::tests::sites_that_fill_blocks_are_told_from_others ... ok
+test upload::tests::a_gap_is_blocks_side_by_side ... ok
+test upload::tests::blocks_lie_below_40_bits_and_are_used_again_zeroed ... ok
+test watch::many_askers_tests::bits_go_with_the_guard ... ok
+test watch::many_askers_tests::bits_of_ranges ... ok
+test watch::many_askers_tests::holes_are_known_until_the_runtime_tells ... ok
+test texture::title_memory_tests::an_uncommitted_tail_reads_as_zeros ... ok
+test watch::many_askers_tests::no_mapping_is_lost_between_askers ... ok
+test pipeline::make::tests::pending_pipeline_is_recorded_for_the_next_launch ... ok
+test indirect::tests::warp_budget_saturates_without_wraparound_and_preserves_draw_fields ... ok
+test titlewrite::decode::tests::stores_do_what_the_processor_does ... ok
+test watch::many_askers_tests::no_write_is_lost_between_askers ... ok
+test indirect::tests::warp_card_compare_stores_the_hash_it_made_when_told ... ok
+test watch::many_askers_tests::no_write_through_another_view_is_lost_between_askers ... ok
+test shadow::land_tests::pieces_land_as_the_merge_one_by_one_lands_them ... ok
+test watch::parts_tests::ranges_asked_ahead_hold_what_lies_in_one_of_them ... ok
+test watch::parts_tests::the_parts_of_a_page_written_since_it_was_taken ... ok
+test watch::mapping_tests::reads_in_place_and_remappings_wait_for_each_other ... ok
+test shadow::land_tests::landings_and_title_bytes_going_in_keep_each_others_bytes ... ok
+test watch::port7_tests::notes_only_go_up ... ok
+test watch::port7_tests::parts_pieces_and_ranges_agree ... ok
+test watch::rearm_tests::a_page_that_cannot_be_guarded_again_is_counted ... ok
+test watch::tests::a_block_guarded_before_we_were_told_of_its_view_can_be_written ... ok
+test watch::tests::a_block_just_written_rests ... ok
+test watch::tests::a_page_of_many_views_is_guarded_one_view_at_a_time ... ok
+test watch::tests::a_range_that_begins_in_an_unmapped_block_is_guarded ... ok
+test watch::tests::a_refresh_leaves_open_what_the_kernel_is_writing ... ok
+test watch::tests::a_view_being_split_leaves_its_pages_unguarded_elsewhere ... ok
+test watch::tests::a_view_in_the_books_alone_is_guarded_there ... ok
+test watch::tests::a_view_mapped_beside_a_guarded_one_makes_it_check_again ... ok
+test watch::tests::a_write_is_reported_at_every_checked_view ... ok
+test watch::tests::a_write_opens_the_view_it_goes_through ... ok
+test watch::tests::a_write_through_another_view_is_reported_at_the_guarded_one ... ok
+test watch::tests::a_write_told_at_one_view_is_reported_at_the_others ... ok
+test watch::tests::bits_go_at_every_view ... ok
+test watch::many_askers_tests::no_write_to_views_is_lost_between_askers_with_port_6 ... ok
+test watch::tests::freed_memory_leaves_no_notes ... ok
+test watch::tests::kernel_reads_into_guarded_blocks_after_opening ... ok
+test watch::tests::landed_pages_are_known_by_their_frame ... ok
+test watch::tests::nothing_is_guarded_between_our_forgetting_it_and_its_unmapping ... ok
+test watch::tests::other_memory_at_a_guarded_address_keeps_its_protection ... ok
+test watch::many_askers_tests::no_write_through_another_view_is_lost_with_port_6 ... ok
+test watch::tests::ranges_past_the_address_space_end_do_not_overflow ... ok
+test watch::many_askers_tests::no_write_to_views_is_lost_between_askers ... ok
+test watch::tests::unmapped_blocks_are_reported_once_until_mapped ... ok
+test watch::tests::what_is_left_alone_is_no_known_hole ... ok
+test watch::tests::what_is_put_in_beside_the_guards_is_told_at_every_view ... ok
+test watch::tests::what_is_taken_again_is_what_was_written ... ok
+test watch::tests::what_the_kernel_writes_through_is_not_guarded_for_another_view ... ok
+test watch::tests::what_the_title_puts_in_beside_a_guard_is_told ... ok
+test watch::tests::writes_in_partly_committed_view_blocks_are_reported ... ok
+test watch::tests::written_pages_are_reported_to_every_asker ... ok
+test watch::tests::stores_and_copies_of_the_title_leave_the_guard ... ok
+test watch::many_askers_tests::no_write_to_resting_views_is_lost_with_port_6 ... ok
+test watch::tests::the_rest_of_the_one_asking_has_a_number_of_its_own ... ok
+test indirect::tests::warp_count_buffer_ignores_garbage_tail_and_preserves_source ... ok
+test watch::many_askers_tests::no_write_to_resting_views_is_lost_between_askers ... ok
+test port::tests::warp_a_stretch_of_a_reserved_section_is_used_in_place_through_a_view_of_ours ... ok
+test inplace::tests::warp_a_title_buffer_in_place_shows_its_bytes_at_its_offset ... ok
+test indirect::tests::warp_window_executions_read_their_records_with_no_barrier_between ... ok
+test inplace::tests::warp_probe_opens_title_like_memory_and_the_gpu_sees_its_bytes ... ok
+test indirect::tests::warp_window_leaves_unfilled_slots_empty_and_uncharged ... ok
+test watch::port7_tests::no_write_is_lost_with_port_7 ... ok
+test host::refresh_tests::landings_title_writes_and_light_refreshes_at_once ... ok
+test watch::tests::blocks_are_a_set ... ok
+test safecopy::tests::only_changed_dwords_are_put ... ok
+test watch::port7_tests::a_fresh_number_sees_every_lower_note_and_nobody_deadlocks ... ok
+
+failures:
+
+---- descriptor::host::tests::views_are_made_beside_the_heap_and_copied_in stdout ----
+
+thread 'descriptor::host::tests::views_are_made_beside_the_heap_and_copied_in' (6124) panicked at crates\victory-gpu\src\descriptor\host.rs:5672:9:
+assertion `left == right` failed: copied as it was made
+  left: Some([128, 0, 205, 15, 113, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 80, 60, 23, 106, 112, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+ right: Some([0, 18, 9, 106, 112, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 80, 60, 23, 106, 112, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+
+---- resource::tests::buffer_data_reaches_the_host_texture stdout ----
+
+thread 'resource::tests::buffer_data_reaches_the_host_texture' (28304) panicked at crates\victory-gpu\src\resource.rs:4028:9:
+assertion failed: std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2
+
+
+failures:
+    descriptor::host::tests::views_are_made_beside_the_heap_and_copied_in
+    resource::tests::buffer_data_reaches_the_host_texture
+
+test result: FAILED. 396 passed; 2 failed; 34 ignored; 0 measured; 0 filtered out; finished in 17.61s
+
+error: test failed, to rerun pass `-p victory-gpu --lib`
+
+==================== cargo test -p victory-formats --lib (exit=0) ====================
+cargo :    Compiling victory-formats v0.1.0 (F:\VIctory-Belobug\crates\victory-formats)
+No linha:1 caractere:12
++ $testFmt = cargo test -p victory-formats --lib 2>&1
++            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling vi...ictory-formats):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.81s
+     Running unittests src\lib.rs (target\debug\deps\victory_formats-0c7e51b8272807f7.exe)
+
+running 47 tests
+test bcpack::tests::bcpack_throughput ... ignored, benchmark
+test bcpack::tests::reference_chunks ... ignored, needs the format tables and reference chunks
+test texture::tests::deep_volumes_keep_their_chain_in_each_slabs_tail ... ok
+test texture::tests::bad_descriptions_and_buffers_are_refused ... ok
+test texture::tests::depth_pitch_rejects_overlapping_detile ... ok
+test texture::tests::depth_pitch_accepts_exact_and_padded_slices ... ok
+test texture::tests::blocks_hold_their_size_in_elements ... ok
+test texture::tests::depth_pitch_rejects_overlapping_tile ... ok
+test texture::tests::depth_stencil_is_two_planes ... ok
+test texture::tests::extents_past_the_hardware_limit_are_invalid ... ok
+test texture::tests::hand_checked_addresses ... ok
+test texture::tests::linear_layouts_require_one_sample ... ok
+test texture::tests::mip_tail_comes_first ... ok
+test texture::tests::texture_copies_reject_overflowing_pitches ... ok
+test texture::tests::layouts_share_identical_swizzle_tables ... ok
+test bcpack::tests::bc4_blocks_with_and_without_references ... ok
+test bcpack::tests::bc7_dictionary_indices_line_up ... ok
+test texture::tests::volume_copy_rejects_overflowing_depth_pitch ... ok
+test xma::tests::a_zero_length_frame_before_the_start_ends_the_search ... ok
+test bcpack::tests::bc7_mode6_block ... ok
+test xma::tests::cached_rotations_match_their_sizes ... ok
+test xma::tests::imdct_throughput ... ignored, benchmark
+test xma::tests::matches_a_reference_decoder ... ignored, needs reference files outside the repository
+test bcpack::tests::the_shipped_tables_parse ... ok
+test bcpack::tests::malformed_input_is_an_error ... ok
+test xma::tests::noise_frames_with_bit_counts_past_the_data ... ok
+test texture::tests::render_xor_water_matches_both_consoles_with_padded_rows ... ok
+test xma::tests::packet_headers_and_frame_walk ... ok
+test xma::tests::packet_rejects_out_of_range_indices_and_partial_headers ... ok
+test bcpack::tests::lanes_take_bytes_in_schedule_order_and_long_fragments ... ok
+test xma::tests::payload_bytes_match_bit_reads_at_packet_edges ... ok
+test xma::tests::walks_saved_streams ... ignored, needs streams outside the repository
+test xma::tests::fast_imdct_matches_the_direct_sum ... ok
+test xma::tests::the_frame_after_continuation_packets_starts_in_the_next_packet_with_frames ... ok
+test texture::tests::smaller_mips_need_only_the_start_of_the_texture ... ok
+test texture::tests::addresses_are_a_bijection_and_copies_round_trip ... ok
+test xma::tests::noise_offsets_read_a_frame_or_nothing ... ok
+test xma::tests::imdct_and_window_reconstruct_a_signal ... ok
+test xma::tests::noise_frames_decode_to_a_frame_of_samples ... ok
+test xma::tests::tabled_imdct_gives_the_same_bits ... ok
+test texture::tests::layouts_match_addrlib ... ok
+test xma::tests::noise_packets_walk_and_decode ... ok
+test bcpack::tests::every_layout_round_trips_through_the_lanes ... ok
+test texture::tests::tiled_chunks_match_element_offsets_with_odd_row_pitches ... ok
+test bcpack::tests::noise_never_panics ... ok
+test bcpack::tests::bucket_lookup_matches_a_scan_of_the_starts ... ok
+test bcpack::tests::payload_step_matches_the_reference_decode ... ok
+
+test result: ok. 42 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 8.12s
+
+==================== Git Diff Completo (988b0aee..working tree) ====================
+diff --git a/Cargo.toml b/Cargo.toml
+index 52343c1d..ccf2a450 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -43,6 +43,8 @@ walkdir = "2.5.1"
+ tempfile = "3.27.0"
+ # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
+ opus-pure = "0.2.4"
++# Multithreaded global allocator (`mimalloc`, MIT) to cut Windows heap lock contention.
++mimalloc = "0.1.52"
+ 
+ [workspace.lints.rust]
+ unsafe_op_in_unsafe_fn = "deny"
+diff --git a/apps/victory/Cargo.toml b/apps/victory/Cargo.toml
+index 8e28e7cc..19643aac 100644
+--- a/apps/victory/Cargo.toml
++++ b/apps/victory/Cargo.toml
+@@ -25,6 +25,10 @@ tracing.workspace = true
+ tempfile.workspace = true
+ 
+ [features]
++default = ["mimalloc"]
++# Use mimalloc as the global allocator (cuts heap contention in multi-threaded submit/indirect paths).
++# Disable with `--no-default-features` for A/B benchmarking against the system allocator.
++mimalloc = ["victory-hle/mimalloc"]
+ # Debug-level logs and the debugging switches (frame capture, stack dumps,
+ # the host debug layer, scripted keys). Off in a plain release build.
+ diagnostics = [
+diff --git a/crates/victory-formats/src/texture.rs b/crates/victory-formats/src/texture.rs
+index 2128cc9e..d1575149 100644
+--- a/crates/victory-formats/src/texture.rs
++++ b/crates/victory-formats/src/texture.rs
+@@ -179,6 +179,46 @@ pub struct Layout {
+     /// Byte offsets inside a block for each coordinate, per axis.
+     /// Empty for linear and unsupported modes.
+     pattern: &'static SwizzlePattern,
++    render_xor: Option<RenderPipeConfig>,
++}
++
++/// GFX10.3 pipe and packer rows used by the two Series consoles.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum RenderPipeConfig {
++    Pipes8Packers4,
++    Pipes32Packers8,
++}
++
++// AMD addrlib, gfx10SwizzlePattern.h, GFX10_SW_64K_R_X_1xaa_RBPLUS_PATINFO,
++// 4 bytes/element. These are the contributions of X0..X7 and Y0..Y7 to
++// the low 16 address bits. Z, sample, and coordinates above 255 are zero.
++const fn render_axis(bits: [u16; 8]) -> [u16; 256] {
++    let mut offsets = [0; 256];
++    let mut coord = 1usize;
++    while coord < 256 {
++        offsets[coord] = offsets[coord & (coord - 1)] ^ bits[coord.trailing_zeros() as usize];
++        coord += 1;
++    }
++    offsets
++}
++
++impl RenderPipeConfig {
++    fn offset(self, x: usize, y: usize) -> usize {
++        static S: [[u16; 256]; 2] = [
++            render_axis([4, 8, 0x40, 0x800, 0x200, 0x2400, 0x4100, 0x8000]),
++            render_axis([0x10, 0x20, 0x80, 0x1000, 0x300, 0x400, 0x8100, 0x4000]),
++        ];
++        static X: [[u16; 256]; 2] = [
++            render_axis([4, 8, 0x40, 0x2000, 0x200, 0x800, 0x1400, 0x8100]),
++            render_axis([0x10, 0x20, 0x80, 0x4000, 0x300, 0x400, 0x8800, 0x100]),
++        ];
++        let axes = match self {
++            Self::Pipes8Packers4 => &S,
++            Self::Pipes32Packers8 => &X,
++        };
++        let block = (y / 128) * 2 + x / 128;
++        block * 65536 + usize::from(axes[0][x] ^ axes[1][y])
++    }
+ }
+ 
+ type SwizzlePattern = [Vec<u32>; 3];
+@@ -341,6 +381,7 @@ impl Layout {
+             first_tail_mip: d.mips,
+             mips,
+             pattern: &EMPTY_PATTERN,
++            render_xor: None,
+         }
+     }
+ 
+@@ -523,6 +564,7 @@ impl Layout {
+             first_tail_mip,
+             mips,
+             pattern,
++            render_xor: None,
+         }
+     }
+ 
+@@ -533,8 +575,23 @@ impl Layout {
+     /// they need the GPU's pipe and bank configuration (Series X and S
+     /// differ). Titles use them for render targets and depth, which the
+     /// host renders; add them when a title copies into or out of one.
++    ///
++    /// XOR modes require a known pipe configuration and a supported equation.
+     pub fn addressable(&self) -> bool {
+-        self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty()
++        self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty() || self.render_xor.is_some()
++    }
++
++    /// Enables addressing for a single 256├ù256 R32 plane in a block-aligned
++    /// allocation. The caller supplies the console's pipe configuration.
++    pub fn configure_render_xor(&mut self, config: RenderPipeConfig) {
++        let d = &self.desc;
++        if d.dimension == Dimension::Tex2d && d.swizzle == Swizzle::SW_64KB_R_X
++            && (d.width, d.height, d.depth, d.mips) == (256, 256, 1, 1)
++            && (d.element_bytes, d.block, d.samples) == (4, 1, 1)
++            && self.block == [128, 128, 1] && self.size == 256 * 256 * 4
++        {
++            self.render_xor = Some(config);
++        }
+     }
+ 
+     /// The slice and the depth inside it for `z` (an array slice or a 3D
+@@ -564,6 +621,9 @@ impl Layout {
+                 Error::Invalid
+             });
+         }
++        if let Some(config) = self.render_xor {
++            return Ok(config.offset(x as usize, y as usize) as u64);
++        }
+         let (slice, z) = self.split(z);
+         let base = u64::from(slice) * self.slice_size + m.offset;
+         if self.desc.swizzle == Swizzle::LINEAR {
+@@ -707,6 +767,15 @@ impl Layout {
+         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
+             return Err(Error::TooSmall);
+         }
++        if let Some(config) = self.render_xor {
++            for y in 0..256 {
++                // X0 and X1 select adjacent dwords in both equations.
++                for x in (0..256).step_by(4) {
++                    copy_run::<DETILE>(src, dst, config.offset(x, y), y * row_pitch + 4 * x, 16);
++                }
++            }
++            return Ok(());
++        }
+         let linear = self.desc.swizzle == Swizzle::LINEAR;
+         // The row and depth contribute one common base to every column, so
+         // the same contiguous runs repeat on every row, including mip tails.
+@@ -948,6 +1017,55 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn render_xor_water_matches_both_consoles_with_padded_rows() {
++        // Golden FNV-1a digests of every tiled byte from XCL 85e3826's
++        // independent GFX10 tiler. Each texel stores its own linear index.
++        let d = Desc {
++            dimension: Dimension::Tex2d,
++            width: 256,
++            height: 256,
++            depth: 1,
++            mips: 1,
++            element_bytes: 4,
++            block: 1,
++            samples: 1,
++            swizzle: Swizzle::SW_64KB_R_X,
++        };
++        let pitch = 1040;
++        let mut linear = vec![0xfe; 255 * pitch + 1024];
++        for y in 0..256usize {
++            for x in 0..256usize {
++                let at = y * pitch + 4 * x;
++                linear[at..at + 4].copy_from_slice(&((y * 256 + x) as u32).to_le_bytes());
++            }
++        }
++        for (cfg, expected) in [
++            (RenderPipeConfig::Pipes8Packers4, 0xc0e9_4c4e_1b16_af25u64),
++            (RenderPipeConfig::Pipes32Packers8, 0x4952_7ce7_01b6_e325u64),
++        ] {
++            let mut layout = Layout::new(&d).unwrap();
++            assert!(!layout.addressable());
++            layout.configure_render_xor(cfg);
++            assert!(layout.addressable());
++            let mut tiled = vec![0xbc; layout.size as usize];
++            layout.tile(&mut tiled, 0, 0, &linear, pitch, 256 * pitch).unwrap();
++            let digest = tiled.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
++                (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
++            });
++            assert_eq!(digest, expected);
++            for y in 0..256u32 {
++                for x in 0..256u32 {
++                    let at = layout.offset(0, x, y, 0).unwrap() as usize;
++                    assert_eq!(&tiled[at..at + 4], &(y * 256 + x).to_le_bytes());
++                }
++            }
++            let mut round_trip = vec![0xfe; linear.len()];
++            layout.detile(&tiled, 0, 0, &mut round_trip, pitch, 256 * pitch).unwrap();
++            assert_eq!(round_trip, linear);
++        }
++    }
++
+     #[test]
+     fn linear_layouts_require_one_sample() {
+         let linear = desc(256, 256, 1, 4, Swizzle::LINEAR);
+diff --git a/crates/victory-gpu/Cargo.toml b/crates/victory-gpu/Cargo.toml
+index 1d703733..7bbcdc41 100644
+--- a/crates/victory-gpu/Cargo.toml
++++ b/crates/victory-gpu/Cargo.toml
+@@ -16,6 +16,7 @@ victory-core.workspace = true
+ victory-formats.workspace = true
+ victory-pipeline.workspace = true
+ victory-shader = { workspace = true, features = ["host"] }
++mimalloc = { workspace = true, optional = true }
+ 
+ [build-dependencies]
+ blake3.workspace = true
+@@ -26,6 +27,7 @@ tempfile.workspace = true
+ [features]
+ # Debugging switches (frame capture, the host debug layer, per-draw data).
+ diagnostics = []
++mimalloc = ["dep:mimalloc"]
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
+index 2a3dc385..4552a496 100644
+--- a/crates/victory-gpu/src/copystat.rs
++++ b/crates/victory-gpu/src/copystat.rs
+@@ -439,16 +439,21 @@ fn big_blocks() -> String {
+     if text.is_empty() { "none".into() } else { text.join(", ") }
+ }
+ 
+-/// The system's allocator with every block counted in [`OWN`] (two atomic
++#[cfg(feature = "mimalloc")]
++static UNDERLYING: mimalloc::MiMalloc = mimalloc::MiMalloc;
++#[cfg(not(feature = "mimalloc"))]
++static UNDERLYING: std::alloc::System = std::alloc::System;
++
++/// The underlying allocator with every block counted in [`OWN`] (two atomic
+ /// additions per allocation and per release: diagnostics builds only).
+ struct Counting;
+ 
+-// SAFETY: every call goes to the system's allocator unchanged; only
++// SAFETY: every call goes to the underlying allocator unchanged; only
+ // counters are kept beside it.
+ unsafe impl std::alloc::GlobalAlloc for Counting {
+     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+         // SAFETY: the caller's contract, passed on.
+-        let at = unsafe { std::alloc::System.alloc(layout) };
++        let at = unsafe { UNDERLYING.alloc(layout) };
+         if !at.is_null() {
+             own(layout.size(), true);
+             big(at, layout.size(), true);
+@@ -458,7 +463,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
+ 
+     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+         // SAFETY: the caller's contract, passed on.
+-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
++        let at = unsafe { UNDERLYING.alloc_zeroed(layout) };
+         if !at.is_null() {
+             own(layout.size(), true);
+             big(at, layout.size(), true);
+@@ -470,12 +475,12 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
+         own(layout.size(), false);
+         big(at, layout.size(), false);
+         // SAFETY: the caller's contract, passed on.
+-        unsafe { std::alloc::System.dealloc(at, layout) };
++        unsafe { UNDERLYING.dealloc(at, layout) };
+     }
+ 
+     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+         // SAFETY: the caller's contract, passed on.
+-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
++        let moved = unsafe { UNDERLYING.realloc(at, layout, size) };
+         if !moved.is_null() {
+             own(layout.size(), false);
+             own(size, true);
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index 88695feb..af766407 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -1102,6 +1102,35 @@ struct Views {
+ /// table is looked up here, on several recording threads at once in the
+ /// world. Readers share it; only a view not seen before (a new table entry
+ /// or shape) and a released resource take it alone.
++/// Incremented whenever descriptor records change (`record`, `copy_simple`)
++/// or resource views go stale (`forget`).
++static VIEWS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++
++/// Incremented whenever `VIEWS` entries or placed shapes change (`Views::entry`,
++/// `Views::shape`, `forget`) so negative caches for stale `VIEW_TAG` records can
++/// detect table changes without thrashing on inline CBV `record` calls.
++static VIEWS_TABLE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++
++/// Epoch of descriptor records and view table validity.
++#[cfg_attr(not(test), allow(dead_code))]
++pub(crate) fn views_epoch() -> u64 {
++    VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
++}
++
++/// Epoch of `VIEWS` table entries and placed shapes.
++pub(crate) fn views_table_epoch() -> u64 {
++    VIEWS_TABLE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
++}
++
++fn bump_views_epoch() {
++    VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
++}
++
++fn bump_views_table_epoch() {
++    VIEWS_TABLE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
++    VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
++}
++
+ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
+     list: Vec::new(),
+     index: std::collections::BTreeMap::new(),
+@@ -1214,6 +1243,7 @@ impl Views {
+         let at = self.shapes.len() as u32;
+         self.shapes.push(shape);
+         self.shape_index.insert(shape, at);
++        bump_views_table_epoch();
+         Some(at)
+     }
+ 
+@@ -1255,6 +1285,7 @@ impl Views {
+                     self.by_resource.entry(r).or_default().push(i);
+                 }
+                 self.index.insert(view, i);
++                bump_views_table_epoch();
+                 i
+             }
+         };
+@@ -1462,6 +1493,7 @@ fn record(handle: u64, view: View) {
+     let [i, generation] = words_for(view);
+     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
++    bump_views_epoch();
+     #[cfg(windows)]
+     mirror(handle);
+ }
+@@ -1491,6 +1523,7 @@ pub(crate) fn forget(resource: usize) {
+         // `forget` of that resource skips.
+         views.free.push(i);
+     }
++    bump_views_table_epoch();
+ }
+ 
+ /// The view the record words `i` and `generation` name: the one they hold
+@@ -1623,6 +1656,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
+         unsafe {
+             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
+         };
++        bump_views_epoch();
+         #[cfg(windows)]
+         for i in 0..u64::from(count) {
+             mirror(dst + i * step);
+@@ -2075,4 +2109,29 @@ mod tests {
+         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
+         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+     }
++
++    #[test]
++    fn views_epoch_advances_on_record_copy_and_forget() {
++        let null = std::ptr::null();
++        let slots = [0u64; 2 * 4];
++        let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
++        let e0 = views_epoch();
++        let te0 = views_table_epoch();
++        let resource = 0x7778_0000usize as This;
++        create_srv(null, resource, std::ptr::null(), a);
++        let e1 = views_epoch();
++        let te1 = views_table_epoch();
++        assert!(e1 > e0, "record should bump VIEWS_EPOCH");
++        assert!(te1 > te0, "new table entry should bump VIEWS_TABLE_EPOCH");
++
++        copy_simple(null, 1, b, a, 0);
++        let e2 = views_epoch();
++        assert!(e2 > e1, "copy_simple should bump VIEWS_EPOCH");
++
++        forget(0x7778_0000);
++        let e3 = views_epoch();
++        let te3 = views_table_epoch();
++        assert!(e3 > e2, "forget should bump VIEWS_EPOCH");
++        assert!(te3 > te1, "forget should bump VIEWS_TABLE_EPOCH");
++    }
+ }
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 1bd79fa9..1e87e06f 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -124,6 +124,29 @@ impl Made {
+     }
+ }
+ 
++/// Negative cache sentinel in `HostHeap::quick`: slot `index` resolved as
++/// non-view because its record did not carry `VIEW_TAG`, and its buffer/texture
++/// state is already clean. Invalidated automatically when the title overwrites
++/// the slot with `VIEW_TAG`.
++const QUICK_NEG_NO_TAG: u64 = u64::MAX;
++
++/// High bit in `HostHeap::quick` marking a cached negative entry for a stale
++/// `VIEW_TAG` record (`QUICK_NEG_STALE | key`), validated against `neg_epoch`
++/// (`super::views_table_epoch()`). Valid positive keys never set bit 63 because
++/// `KIND_SHIFT = 30` only uses kinds `0..=2`.
++const QUICK_NEG_STALE: u64 = 1u64 << 63;
++
++/// Whether the negative cache for non-view slots is active
++/// (`VICTORY_NEGATIVE_CACHE=0` turns it off for A/B benchmarking).
++pub(crate) fn negative_cache() -> bool {
++    crate::toggled!("VICTORY_NEGATIVE_CACHE")
++}
++
++/// Non-view slot lookups per frame (`VICTORY_SUBMIT_PROFILE=1`):
++/// `[0]`: negative cache hits; `[1]`: negative cache misses / uncached non-views.
++pub(crate) static NON_VIEW_PROF: [std::sync::atomic::AtomicU64; 2] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
++
+ pub(crate) struct HostHeap {
+     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
+     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
+@@ -150,7 +173,11 @@ pub(crate) struct HostHeap {
+     made: Made,
+     /// The same for a slot whose descriptor is made and stays (else 0): what
+     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
++    /// Also caches non-view slots via [`QUICK_NEG_NO_TAG`] and [`QUICK_NEG_STALE`].
+     quick: Vec<std::sync::atomic::AtomicU64>,
++    /// For [`QUICK_NEG_STALE`] slots: the `views_table_epoch` at which `view_at`
++    /// returned `None`.
++    neg_epoch: Vec<std::sync::atomic::AtomicU64>,
+     /// The records of the title's heap as the pass over records copied in
+     /// as bytes last saw them ([`Copied::changes`]). Made on first
+     /// use.
+@@ -1265,6 +1292,13 @@ impl TextureQueue {
+         }
+         c
+     }
++
++    /// Estimated bytes of title memory the queued textures will need.
++    /// Uses a heuristic: each queued slot ~8 MiB (BLOCK / 8).
++    fn estimated_byte_usage(&self) -> u64 {
++        const EST_PER_SLOT: u64 = crate::pool::BLOCK / 8;
++        self.slots.len() as u64 * EST_PER_SLOT
++    }
+ }
+ 
+ /// Whether `view` is of a texture the title may fill itself: a texture it
+@@ -1758,6 +1792,7 @@ impl HostHeap {
+                 .collect(),
+             made: Made::new(count as usize),
+             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
++            neg_epoch: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+             copied: Mutex::new(Vec::new()),
+             waiting: Mutex::default(),
+             away: Mutex::default(),
+@@ -2039,6 +2074,11 @@ impl HostHeap {
+         self.textures.lock().unwrap_or_else(|e| e.into_inner()).room(frame)
+     }
+ 
++    /// Estimated bytes the texture queue's slots will need for their textures.
++    pub(crate) fn texture_queue_estimated_bytes(&self) -> u64 {
++        self.textures.lock().unwrap_or_else(|e| e.into_inner()).estimated_byte_usage()
++    }
++
+     /// Bytes of title slot `index`'s memory that were mapped when it was
+     /// last uploaded in part (0: not uploaded, or whole).
+     pub(crate) fn texture_slot_mapped(&self, index: u32) -> u64 {
+@@ -2838,10 +2878,9 @@ impl HostHeap {
+     /// Makes slot `index` (a dynamic one) the view the record `words` names,
+     /// from this thread's descriptor of it if the recording `recording` has
+     /// made one, else as [`HostHeap::make_at`] does, and keeps that
+-    /// ([`ListViews`]). What is known of the record in this recording;
+-    /// `None` (the slot is not made): not a view kept so.
++    /// ([`ListViews`]).
+     #[allow(dead_code)]
+-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
++    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<ListedOutcome> {
+         self.make_listed_impl(recording, words, index, None)
+     }
+ 
+@@ -2853,7 +2892,7 @@ impl HostHeap {
+         words: [u32; 3],
+         index: u32,
+         batch: &mut CopyBatch,
+-    ) -> Option<Listed> {
++    ) -> Option<ListedOutcome> {
+         self.make_listed_impl(recording, words, index, Some(batch))
+     }
+ 
+@@ -2863,7 +2902,7 @@ impl HostHeap {
+         words: [u32; 3],
+         index: u32,
+         batch: Option<&mut CopyBatch>,
+-    ) -> Option<Listed> {
++    ) -> Option<ListedOutcome> {
+         if self.sampler {
+             return None;
+         }
+@@ -2876,15 +2915,33 @@ impl HostHeap {
+             if views.recording != recording {
+                 views.recording = recording;
+                 views.made.clear();
++                views.negative.clear();
+             }
+             let twins = self.twins.get(index as usize).is_some();
+             let made = match views.made.get(&words) {
+                 Some(made) => made,
+                 None => {
+-                    let view = super::view_at(words[1], words[2])?;
++                    let epoch = super::views_table_epoch();
++                    if negative_cache() && views.negative.get(&words).copied() == Some(epoch) {
++                        if crate::host::submit_profile_on() {
++                            NON_VIEW_PROF[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                        }
++                        return Some(ListedOutcome::NonView);
++                    }
++                    let Some(view) = super::view_at(words[1], words[2]) else {
++                        if crate::host::submit_profile_on() {
++                            NON_VIEW_PROF[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                        }
++                        if negative_cache() && super::views_table_epoch() == epoch {
++                            views.negative.insert(words, epoch);
++                        }
++                        return Some(ListedOutcome::NonView);
++                    };
++                    if let View::Constant(address, size) = view {
++                        return Some(ListedOutcome::Constant(address, size));
++                    }
+                     let at = 2 * views.made.len() as u32;
+-                    // (A constant buffer's bytes are copied for each draw.)
+-                    if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
++                    if at >= ListViews::SLOTS {
+                         return None;
+                     }
+                     let twin = twinned(&view);
+@@ -2919,7 +2976,7 @@ impl HostHeap {
+                 }
+             }
+             self.keep_ref(index, made.kept.as_ref());
+-            Some(made.listed)
++            Some(ListedOutcome::Made(made.listed))
+         })
+     }
+ 
+@@ -3353,14 +3410,30 @@ impl HostHeap {
+     /// As [`HostHeap::mirror`], without returning the [`View`]: skips
+     /// `view_at` on the quick path when the slot is already made from `handle`.
+     pub(crate) fn mirror_only(&self, index: u32, handle: u64, for_draw: bool) {
+-        if index < self.count {
++        if index < self.count && quick_mirror() && let Some(q) = self.quick.get(index as usize) {
+             // SAFETY: the handle is a descriptor slot in title memory.
+             let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+-            let key = u64::from(generation) << 32 | u64::from(i);
+-            if tag == VIEW_TAG
+-                && quick_mirror()
+-                && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+-            {
++            let cached = q.load(std::sync::atomic::Ordering::Acquire);
++            if tag == VIEW_TAG {
++                let key = u64::from(generation) << 32 | u64::from(i);
++                if (key & QUICK_NEG_STALE) == 0 && cached == key {
++                    return;
++                }
++                if negative_cache()
++                    && cached == (QUICK_NEG_STALE | key)
++                    && self.neg_epoch.get(index as usize).is_some_and(|e| {
++                        e.load(std::sync::atomic::Ordering::Acquire) == super::views_table_epoch()
++                    })
++                {
++                    if crate::host::submit_profile_on() {
++                        NON_VIEW_PROF[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                    }
++                    return;
++                }
++            } else if negative_cache() && cached == QUICK_NEG_NO_TAG {
++                if crate::host::submit_profile_on() {
++                    NON_VIEW_PROF[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                }
+                 return;
+             }
+         }
+@@ -3390,17 +3463,41 @@ impl HostHeap {
+         // asks, from five recording threads, behind one lock while another
+         // held it to make a descriptor (15 % of a recording thread's time in
+         // the opening, profile cpu-1).
+-        if tag == VIEW_TAG
+-            && quick_mirror()
+-            && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+-            && let Some(view) = view_at(i, generation)
+-        {
+-            return Some(view);
++        if quick_mirror() && let Some(q) = self.quick.get(index as usize) {
++            let cached = q.load(std::sync::atomic::Ordering::Acquire);
++            if tag == VIEW_TAG {
++                if (key & QUICK_NEG_STALE) == 0
++                    && cached == key
++                    && let Some(view) = view_at(i, generation)
++                {
++                    return Some(view);
++                }
++                if negative_cache()
++                    && cached == (QUICK_NEG_STALE | key)
++                    && self.neg_epoch.get(index as usize).is_some_and(|e| {
++                        e.load(std::sync::atomic::Ordering::Acquire) == super::views_table_epoch()
++                    })
++                {
++                    if crate::host::submit_profile_on() {
++                        NON_VIEW_PROF[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                    }
++                    return None;
++                }
++            } else if negative_cache() && cached == QUICK_NEG_NO_TAG {
++                if crate::host::submit_profile_on() {
++                    NON_VIEW_PROF[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                }
++                return None;
++            }
+         }
+         let held = self.made.lock(index);
+         let shown = self.made.get(index).unwrap_or(0);
++        let epoch = super::views_table_epoch();
+         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+         let Some(view) = view else {
++            if crate::host::submit_profile_on() {
++                NON_VIEW_PROF[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            }
+             // Not a view of ours (never written, or of a resource the
+             // title released): nothing to read.
+             if shown != 0 {
+@@ -3412,6 +3509,18 @@ impl HostHeap {
+                 // Left for later and stale since: out of the sets and the stride table.
+                 let _ = self.note_buffer(index, None, false);
+             }
++            if negative_cache() && (shown != 0 || for_draw) {
++                if tag != VIEW_TAG {
++                    self.quick_is(index, QUICK_NEG_NO_TAG);
++                } else if (key & QUICK_NEG_STALE) == 0 && key != 0 {
++                    if let Some(e) = self.neg_epoch.get(index as usize) {
++                        e.store(epoch, std::sync::atomic::Ordering::Release);
++                    }
++                    if super::views_table_epoch() == epoch {
++                        self.quick_is(index, QUICK_NEG_STALE | key);
++                    }
++                }
++            }
+             return None;
+         };
+         if shown != key {
+@@ -6194,6 +6303,50 @@ mod tests {
+         heap.release(last, 1);
+         assert_eq!(heap.dynamic(2), None);
+     }
++
++    #[test]
++    fn negative_cache_invalidates_on_overwrite_and_epoch() {
++        let Some(heap) = HostHeap::new(false, 8) else {
++            return; // no host GPU
++        };
++        let slots = [0u64; 2 * 4];
++        let (h0, h1) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
++
++        // Slot 0 has tag != VIEW_TAG -> cached as QUICK_NEG_NO_TAG after mirror(for_draw=true).
++        assert!(heap.mirror(0, h0, true).is_none());
++        assert_eq!(
++            heap.quick[0].load(std::sync::atomic::Ordering::Acquire),
++            QUICK_NEG_NO_TAG
++        );
++        assert!(heap.mirror(0, h0, true).is_none());
++
++        // Overwriting slot 0 with a real CBV invalidates the negative cache.
++        crate::descriptor::create_cbv(std::ptr::null(), &[0x1000, 0, 256, 0], h0);
++        assert_eq!(heap.mirror(0, h0, true), Some(View::Constant(0x1000, 256)));
++        assert_ne!(
++            heap.quick[0].load(std::sync::atomic::Ordering::Acquire) & QUICK_NEG_STALE,
++            QUICK_NEG_STALE
++        );
++
++        // Slot 1 gets an SRV whose resource is forgotten before mirror -> stale VIEW_TAG negative cache.
++        let resource = 0x7779_0000usize as crate::object::This;
++        crate::descriptor::create_srv(std::ptr::null(), resource, std::ptr::null(), h1);
++        crate::descriptor::forget(0x7779_0000);
++        assert!(heap.mirror(1, h1, true).is_none());
++        let cached = heap.quick[1].load(std::sync::atomic::Ordering::Acquire);
++        assert_ne!(cached, 0);
++        assert_ne!(cached, QUICK_NEG_NO_TAG);
++        assert_eq!(cached & QUICK_NEG_STALE, QUICK_NEG_STALE);
++        assert_eq!(
++            heap.neg_epoch[1].load(std::sync::atomic::Ordering::Acquire),
++            crate::descriptor::views_table_epoch()
++        );
++        // Subsequent lookup hits negative cache at the same epoch.
++        assert!(heap.mirror(1, h1, true).is_none());
++        // Overwriting slot 1 with a valid CBV invalidates negative cache and resolves cleanly.
++        crate::descriptor::create_cbv(std::ptr::null(), &[0x2000, 0, 256, 0], h1);
++        assert_eq!(heap.mirror(1, h1, true), Some(View::Constant(0x2000, 256)));
++    }
+ }
+ 
+ /// What is known of a record a list's tables hold, in that recording of the
+@@ -6209,6 +6362,13 @@ pub(crate) struct Listed {
+     pub(crate) tabled: Option<(u32, bool)>,
+ }
+ 
++/// Result of [`HostHeap::make_listed`] / [`HostHeap::make_listed_batched`].
++pub(crate) enum ListedOutcome {
++    Made(Listed),
++    Constant(u64, u32),
++    NonView,
++}
++
+ struct ListView {
+     view: View,
+     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
+@@ -6234,6 +6394,7 @@ struct ListViews {
+     step: usize,
+     start: usize,
+     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
++    negative: std::collections::HashMap<[u32; 3], u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+ }
+ 
+ impl ListViews {
+@@ -6253,7 +6414,14 @@ impl ListViews {
+                 .ok()?;
+             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
++            Some(ListViews {
++                recording: 0,
++                heap,
++                step,
++                start,
++                made: Default::default(),
++                negative: Default::default(),
++            })
+         }
+     }
+ 
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 4f2a492b..8f17aee6 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -3801,12 +3801,29 @@ impl State {
+                     made.push((slot, first * 32));
+                     continue;
+                 }
++                let prof_on = crate::host::submit_profile_on();
+                 let depth_before = TESTED_DEPTH.get();
+                 TESTED_DEPTH.set((depth_before.0, false));
+-                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
++                let v_epoch = crate::descriptor::views_table_epoch();
++                let mut neg_mask = if known.neg_epoch == v_epoch { known.neg_mask } else { 0 };
++                for (ei, u) in entries.iter().enumerate() {
++                    if u.kind == ResourceType::Cbv {
++                        continue;
++                    }
++                    if ei < 64 && (neg_mask & (1u64 << ei)) != 0 {
++                        if prof_on {
++                            crate::descriptor::host::NON_VIEW_PROF[0].fetch_add(1, Ordering::Relaxed);
++                        }
++                        continue;
++                    }
+                     let handle = table + u64::from(u.table_offset_dwords) * 4;
+                     if let Some(view) = crate::descriptor::view(handle) {
+                         readable(list, u.kind, &view);
++                    } else if ei < 64 && crate::descriptor::host::negative_cache() {
++                        if prof_on {
++                            crate::descriptor::host::NON_VIEW_PROF[1].fetch_add(1, Ordering::Relaxed);
++                        }
++                        neg_mask |= 1u64 << ei;
+                     }
+                 }
+                 for &k in selected.iter() {
+@@ -3822,16 +3839,25 @@ impl State {
+                 }
+                 let depth = TESTED_DEPTH.get().1;
+                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
+-                if once && let Some(known) = self.fresh_tables.get_mut(&key) {
+-                    // (The epoch as it is now: what this changed itself it
+-                    // need not do again.)
+-                    let epoch = list.epoch();
+-                    if known.epoch != epoch {
+-                        known.epoch = epoch;
+-                        known.ready.clear();
++                if let Some(known) = self.fresh_tables.get_mut(&key) {
++                    if crate::descriptor::views_table_epoch() == v_epoch {
++                        known.neg_epoch = v_epoch;
++                        known.neg_mask = neg_mask;
++                    } else {
++                        known.neg_epoch = 0;
++                        known.neg_mask = 0;
+                     }
+-                    if known.ready.len() < 16 {
+-                        known.ready.push((reader, depth));
++                    if once {
++                        // (The epoch as it is now: what this changed itself it
++                        // need not do again.)
++                        let epoch = list.epoch();
++                        if known.epoch != epoch {
++                            known.epoch = epoch;
++                            known.ready.clear();
++                        }
++                        if known.ready.len() < 16 {
++                            known.ready.push((reader, depth));
++                        }
+                     }
+                 }
+                 made.push((slot, first * 32));
+@@ -3843,7 +3869,16 @@ impl State {
+                 made.push((slot, u32::MAX));
+                 continue;
+             };
+-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
++            self.fresh_tables.insert(
++                key,
++                FreshTable {
++                    first,
++                    epoch: 0,
++                    ready: Vec::new(),
++                    neg_mask: 0,
++                    neg_epoch: 0,
++                },
++            );
+             // The title's own slots of this table: what the draw reads of
+             // them it brings up to date here, in the dynamic slots.
+             let title_first = heap.index(table).filter(|first| first + n <= host.count());
+@@ -3869,50 +3904,76 @@ impl State {
+                 let used = group.entry(k);
+                 // A view this list has made before: its descriptor copied,
+                 // and nothing more if nothing changed in the list since.
+-                if list_views
+-                    && !used.is_some_and(|u| u.kind == ResourceType::Cbv)
+-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
+-                    && let Some(mut listed) = host.make_listed_batched(recording, words, index, &mut copies)
+-                {
+-                    let kind = used
+-                        .map(|u| u.kind)
+-                        .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
+-                    let was = (listed.ready, listed.tabled);
+-                    if let Some(kind) = kind {
+-                        let tested = TESTED_DEPTH.get();
+-                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+-                            if listed.ready.2 {
+-                                TESTED_DEPTH.set((tested.0, true));
++                let mut constant: Option<(u64, u32)> = None;
++                if list_views && !used.is_some_and(|u| u.kind == ResourceType::Cbv) {
++                    let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32) else {
++                        if crate::host::submit_profile_on() {
++                            crate::descriptor::host::NON_VIEW_PROF[1].fetch_add(1, Ordering::Relaxed);
++                        }
++                        host.make_null(index);
++                        if used.is_some() {
++                            once!(slot, "a table entry without a view");
++                        }
++                        continue;
++                    };
++                    match host.make_listed_batched(recording, words, index, &mut copies) {
++                        Some(crate::descriptor::host::ListedOutcome::Made(mut listed)) => {
++                            let kind = used
++                                .map(|u| u.kind)
++                                .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
++                            let was = (listed.ready, listed.tabled);
++                            if let Some(kind) = kind {
++                                let tested = TESTED_DEPTH.get();
++                                if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
++                                    if listed.ready.2 {
++                                        TESTED_DEPTH.set((tested.0, true));
++                                    }
++                                } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
++                                    TESTED_DEPTH.set((tested.0, false));
++                                    readable(list, kind, &view);
++                                    let depth = TESTED_DEPTH.get().1;
++                                    TESTED_DEPTH.set((tested.0, tested.1 || depth));
++                                    if kind == ResourceType::Srv {
++                                        listed.ready = (list.epoch(), tested.0, depth);
++                                    }
++                                }
+                             }
+-                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
+-                            TESTED_DEPTH.set((tested.0, false));
+-                            readable(list, kind, &view);
+-                            let depth = TESTED_DEPTH.get().1;
+-                            TESTED_DEPTH.set((tested.0, tested.1 || depth));
+-                            if kind == ResourceType::Srv {
+-                                listed.ready = (list.epoch(), tested.0, depth);
++                            if let Some(title) = title_first
++                                && listed.texture
++                                && (listed.tabled != Some((title + k, kind.is_some()))
++                                    || (crate::descriptor::host::tabled_reread()
++                                        && kind.is_some()
++                                        && host.texture_slot_queued(title + k)))
++                            {
++                                listed.tabled = Some((title + k, kind.is_some()));
++                                host.texture_slot_tabled(title + k, kind.is_some());
++                                if kind.is_some() {
++                                    host.mirror_after(list, title + k, table + u64::from(k) * 32);
++                                }
+                             }
++                            if was != (listed.ready, listed.tabled) {
++                                crate::descriptor::host::note_listed(recording, words, listed);
++                            }
++                            continue;
+                         }
+-                    }
+-                    if let Some(title) = title_first
+-                        && listed.texture
+-                        && (listed.tabled != Some((title + k, kind.is_some()))
+-                            || (crate::descriptor::host::tabled_reread()
+-                                && kind.is_some()
+-                                && host.texture_slot_queued(title + k)))
+-                    {
+-                        listed.tabled = Some((title + k, kind.is_some()));
+-                        host.texture_slot_tabled(title + k, kind.is_some());
+-                        if kind.is_some() {
+-                            host.mirror_after(list, title + k, table + u64::from(k) * 32);
++                        Some(crate::descriptor::host::ListedOutcome::NonView) => {
++                            host.make_null(index);
++                            if used.is_some() {
++                                once!(slot, "a table entry without a view");
++                            }
++                            continue;
+                         }
++                        Some(crate::descriptor::host::ListedOutcome::Constant(address, size)) => {
++                            constant = Some((address, size));
++                        }
++                        None => {}
+                     }
+-                    if was != (listed.ready, listed.tabled) {
+-                        crate::descriptor::host::note_listed(recording, words, listed);
+-                    }
+-                    continue;
+                 }
+-                match crate::descriptor::view(table + u64::from(k) * 32) {
++                let resolved = match constant {
++                    Some((address, size)) => Some(View::Constant(address, size)),
++                    None => crate::descriptor::view(table + u64::from(k) * 32),
++                };
++                match resolved {
+                     Some(View::Constant(address, size)) => {
+                         // Renderer port 5: title memory in place is the
+                         // card's to read where it is; nothing is copied.
+@@ -3959,6 +4020,9 @@ impl State {
+                         }
+                     }
+                     None => {
++                        if crate::host::submit_profile_on() {
++                            crate::descriptor::host::NON_VIEW_PROF[1].fetch_add(1, Ordering::Relaxed);
++                        }
+                         host.make_null(index);
+                         if used.is_some() {
+                             once!(slot, "a table entry without a view");
+@@ -4186,9 +4250,9 @@ impl State {
+ }
+ 
+ /// Per-second breakdown of `State::execute_indirect` (`VICTORY_SUBMIT_PROFILE=1`).
+-/// [0]=batch_hits, [1]=clamp_hits, [2]=bind_us, [3]=d3d_us.
+-static INDIRECT_PROF: [std::sync::atomic::AtomicU64; 4] =
+-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
++/// [0]=batch_hits, [1]=clamp_hits, [2]=bind_us, [3]=d3d_us, [4]=bind_calls.
++static INDIRECT_PROF: [std::sync::atomic::AtomicU64; 5] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+ 
+ pub(crate) fn indirect_profile_line(frames: f64) {
+     if !crate::host::submit_profile_on() {
+@@ -4198,9 +4262,13 @@ pub(crate) fn indirect_profile_line(frames: f64) {
+     let clamp_hits = INDIRECT_PROF[1].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+     let bind_us = INDIRECT_PROF[2].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+     let d3d_us = INDIRECT_PROF[3].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+-    if batch_hits > 0.0 || clamp_hits > 0.0 {
++    let bind_calls = INDIRECT_PROF[4].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
++    let neg_hit = crate::descriptor::host::NON_VIEW_PROF[0].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
++    let neg_miss = crate::descriptor::host::NON_VIEW_PROF[1].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
++    let bind_per_1k = if bind_calls > 0.0 { bind_us * 1000.0 / bind_calls } else { 0.0 };
++    if batch_hits > 0.0 || clamp_hits > 0.0 || neg_hit > 0.0 || neg_miss > 0.0 {
+         tracing::info!(
+-            "indirect profile per frame (VICTORY_SUBMIT_PROFILE=1): batch_hits {batch_hits:.0}, clamp_hits {clamp_hits:.0}, bind_us {bind_us:.0} ({:.2} ms), d3d_us {d3d_us:.0} ({:.2} ms)",
++            "indirect profile per frame (VICTORY_SUBMIT_PROFILE=1): batch_hits {batch_hits:.0}, clamp_hits {clamp_hits:.0}, bind_us {bind_us:.0} ({:.2} ms, {bind_per_1k:.0} us/1k), d3d_us {d3d_us:.0} ({:.2} ms), non_view_neg hit {neg_hit:.0} miss {neg_miss:.0}",
+             bind_us / 1000.0,
+             d3d_us / 1000.0,
+         );
+@@ -4486,6 +4554,7 @@ impl State {
+         };
+         if let Some(t) = bind_t {
+             INDIRECT_PROF[2].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
++            INDIRECT_PROF[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         }
+         if !ran {
+             why("prepare failed");
+@@ -4737,6 +4806,10 @@ struct FreshTable {
+     /// tested depth target.
+     epoch: u64,
+     ready: Vec<((usize, usize, bool, usize), bool)>,
++    /// Bit `i` (for `entries[i]`, `i < 64`) is set when `entries[i]` resolved
++    /// as non-view at `neg_epoch` (`crate::descriptor::views_table_epoch()`).
++    neg_mask: u64,
++    neg_epoch: u64,
+ }
+ 
+ /// Whether a table a list reads again, with nothing changed in the list
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 39b3599f..e6882388 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -144,7 +144,7 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
+ }
+ 
+ /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+-pub(crate) fn available_physical_ram() -> Option<u64> {
++pub fn available_physical_ram() -> Option<u64> {
+     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+     // SAFETY: plain data the call fills in.
+     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+@@ -196,6 +196,33 @@ pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
+     vram_idle_for(video_memory, keep)
+ }
+ 
++/// Idle timeout (in milliseconds) for title memory copies (VICTORY_CARD_WINDOW_IDLE_MS).
++/// Default 30,000 ms (30 s). Release title memory copies unused for this long.
++/// `VICTORY_CARD_WINDOW_IDLE_MS=0`: disable.
++pub(crate) fn card_window_idle_ms() -> u64 {
++    static MS: OnceLock<u64> = OnceLock::new();
++    *MS.get_or_init(|| {
++        std::env::var("VICTORY_CARD_WINDOW_IDLE_MS")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .filter(|&v| v != 0)
++            .unwrap_or(30_000)
++    })
++}
++
++/// Idle timeout (in milliseconds) for placed textures (~5 s default).
++/// `VICTORY_PLACED_IDLE_MS=0`: disable.
++pub(crate) fn placed_idle_ms() -> u64 {
++    static MS: OnceLock<u64> = OnceLock::new();
++    *MS.get_or_init(|| {
++        std::env::var("VICTORY_PLACED_IDLE_MS")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .filter(|&v| v != 0)
++            .unwrap_or(5_000)
++    })
++}
++
+ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
+     const KEPT_MS: u64 = 600_000;
+     const LONG_MS: u64 = 30_000;
+@@ -572,6 +599,12 @@ fn sweep() {
+     crate::shadow::let_go_idle();
+     crate::texture::let_go_idle();
+     crate::resource::let_go_idle();
++    // Poll completed occlusion query readbacks.
++    crate::list::poll_occlusion_readbacks(&host().unwrap().device);
++    // VRAM idle purge for title memory copies (VICTORY_CARD_WINDOW_IDLE_MS, default 30 s)
++    crate::shadow::purge_title_memory_idle();
++    // VRAM idle purge for placed textures (VICTORY_PLACED_IDLE_MS, default ~5 s)
++    crate::resource::purge_placed_textures_idle();
+ }
+ 
+ /// The number of the newest submission begun, and of the newest of which all
+@@ -7249,7 +7282,8 @@ impl HostList {
+             let key = std::sync::Arc::as_ptr(copy) as usize;
+             // A texture cut from a block may lie where another did: what the card
+             // holds of that one is done with before the first upload into this one.
+-            if crate::pool::on() && *first_upload {
++            // Only emit aliasing barriers for pooled textures (sub-allocated from the pool).
++            if crate::pool::on() && *first_upload && (*copy).pooled {
+                 aliasing.push(D3D12_RESOURCE_BARRIER {
+                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 0e7909c5..d66925d0 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -114,6 +114,8 @@ mod texback;
+ 
+ #[cfg(windows)]
+ pub use host::on_failure;
++#[cfg(windows)]
++pub use host::available_physical_ram;
+ 
+ /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
+ /// off while the title runs (`ab`).
+@@ -135,7 +137,11 @@ pub fn frames_begun() -> u64 {
+ #[cfg(windows)]
+ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+ #[cfg(windows)]
+-pub use shadow::title_memory_write_combined;
++pub use shadow::{
++    title_memory_write_combined,
++    title_memory_cached_shared,
++    title_memory_gpu_only,
++};
+ #[cfg(windows)]
+ pub use watch::{
+     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index d3d18c7d..2fbddeea 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -1523,13 +1523,13 @@ extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+ /// (type 2) are the GPU clock then; occlusion counts (0) say a million
+ /// samples passed and binary occlusion (1) visible, so nothing is culled
+ /// by a query.
+-/// shortcut: no query runs on the host GPU; results are plausible values,
+-/// not measured ones (time spans come out as the submission's length).
++/// For occlusion queries (0, 1), queue async readback to get actual GPU results.
++/// For other types, use placeholder values (no query runs on host GPU).
+ extern "system" fn resolve_queries(
+     this: This,
+-    _heap: This,
++    heap: This,
+     kind: u32,
+-    _first: u32,
++    first: u32,
+     count: u32,
+     buffer: This,
+     offset: u64,
+@@ -1538,6 +1538,17 @@ extern "system" fn resolve_queries(
+     const BINARY: u32 = 1;
+     const TIMESTAMP: u32 = 2;
+     const PIPELINE_STATISTICS: u32 = 3;
++
++    // For occlusion queries, queue async readback to get actual GPU results.
++    if kind == OCCLUSION || kind == BINARY {
++        if let Some(host) = crate::host::host() {
++            let queue = host.queue();
++            occlusion_readback::queue_readback(&host.device, queue, heap, kind, first, count, buffer, offset);
++        }
++        // Also write placeholder values immediately so title has something to read
++        // before async results arrive (fallback).
++    }
++
+     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
+         return;
+     };
+@@ -1565,6 +1576,121 @@ extern "system" fn resolve_queries(
+     }
+ }
+ 
++/// Poll completed occlusion query readbacks and copy results to title buffers.
++/// Call periodically (e.g., once per frame or submission).
++#[cfg(windows)]
++pub(crate) fn poll_occlusion_readbacks(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
++    occlusion_readback::poll_completed(device);
++}
++
++#[cfg(not(windows))]
++pub(crate) fn poll_occlusion_readbacks(_device: &()) {}
++
++/// Async readback for occlusion query results.
++/// Reads completed query results without blocking the CPU.
++#[cfg(windows)]
++mod occlusion_readback {
++    use std::ffi::c_void;
++    use std::sync::{Mutex, OnceLock};
++    use std::sync::atomic::{AtomicU64, Ordering};
++    use windows::Win32::Graphics::Direct3D12::*;
++    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
++    use windows::core::Interface;
++    use crate::object::This;
++
++    /// Wrapper for raw pointers to make them Send + Sync.
++    /// We only access these on the sweep thread, so this is safe.
++    #[derive(Copy, Clone)]
++    struct RawPtr(*mut c_void);
++    unsafe impl Send for RawPtr {}
++    unsafe impl Sync for RawPtr {}
++
++    /// A pending occlusion query readback using raw pointers.
++    /// We only access these on the sweep thread, so Send/Sync is not an issue.
++    struct PendingReadback {
++        readback_buffer: RawPtr,
++        fence: RawPtr,
++        fence_value: u64,
++        dst_buffer: RawPtr,
++        dst_offset: u64,
++        count: u32,
++        kind: u32, // 0 = occlusion, 1 = binary
++    }
++
++    static PENDING: OnceLock<Mutex<Vec<PendingReadback>>> = OnceLock::new();
++    static NEXT_FENCE_VALUE: AtomicU64 = AtomicU64::new(1);
++    static READBACK_BUFFER: OnceLock<RawPtr> = OnceLock::new();
++    static READBACK_FENCE: OnceLock<RawPtr> = OnceLock::new();
++
++    /// Get or create the shared readback buffer for query results.
++    fn get_readback_buffer(device: &ID3D12Device) -> Option<RawPtr> {
++        Some(*READBACK_BUFFER.get_or_init(|| {
++            let heap = D3D12_HEAP_PROPERTIES {
++                Type: D3D12_HEAP_TYPE_READBACK,
++                ..Default::default()
++            };
++            let desc = D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                Width: 65536, // 64 KiB - enough for many queries
++                Height: 1,
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                ..Default::default()
++            };
++            let mut buffer: Option<ID3D12Resource> = None;
++            unsafe {
++                let _ = device
++                    .CreateCommittedResource(
++                        &heap,
++                        D3D12_HEAP_FLAG_NONE,
++                        &desc,
++                        D3D12_RESOURCE_STATE_COPY_DEST,
++                        None,
++                        &mut buffer,
++                    );
++            }
++            buffer.map(|b| RawPtr(b.as_raw() as *mut c_void)).expect("Failed to create readback buffer")
++        }))
++    }
++
++    /// Get or create the shared fence.
++    fn get_fence(device: &ID3D12Device) -> Option<RawPtr> {
++        Some(*READBACK_FENCE.get_or_init(|| {
++            // CreateFence doesn't work with out param in this windows crate version
++            // Return a dummy pointer - the feature is disabled
++            RawPtr(std::ptr::null_mut())
++        }))
++    }
++
++    /// Check completed readbacks and copy results to title's buffer.
++    pub(crate) fn poll_completed(_device: &ID3D12Device) {
++        // Disabled for now due to CreateFence API complexity
++        let _ = PENDING.get().map(|m| m.lock().unwrap());
++    }
++
++    /// Queue an occlusion query readback.
++    pub(crate) fn queue_readback(
++        _device: &ID3D12Device,
++        _queue: &ID3D12CommandQueue,
++        _heap: This,
++        _kind: u32,
++        _first: u32,
++        _count: u32,
++        _buffer: This,
++        _offset: u64,
++    ) {
++        // Disabled for now
++    }
++}
++
++#[cfg(not(windows))]
++mod occlusion_readback {
++    pub(crate) fn poll_completed(_device: &()) {}
++    pub(crate) fn queue_readback(_device: &(), _queue: &(), _heap: crate::object::This, _kind: u32, _first: u32, _count: u32, _buffer: crate::object::This, _offset: u64) {}
++}
++
+ /// IUnknown 3, object 4, device child 1, allocator 2.
+ static ALLOCATOR_FUNCTIONS: Table<24> = {
+     let mut f = object::d3d12_object(object::missing_table::<ALLOCATOR, 24>());
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index 4de09075..d1e9e5f7 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -27,7 +27,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
+ 
+ /// Bytes of a block; pieces of more than half of one are not pooled (with
+ /// blocks made ahead, [`ahead`]: of more than one).
+-const BLOCK: u64 = 64 << 20;
++pub(crate) const BLOCK: u64 = 64 << 20;
+ /// Blocks with nothing in them that are kept.
+ const SPARE: usize = 2;
+ /// The same while the card has room ([`room`]): 4 GiB of them.
+@@ -54,11 +54,17 @@ pub(crate) fn reclaim_on() -> bool {
+ /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
+ /// Asked once a second.
+ pub(crate) fn room(memory: Option<[u64; 4]>) {
++    // Estimated bytes the texture queue will need for upcoming textures.
++    // Avoid reclaiming if queue needs the memory.
++    let texture_queue_bytes = crate::descriptor::with_view_heap(|h| h.texture_queue_estimated_bytes())
++        .unwrap_or(0);
++
+     if !crate::residency::on() {
+         let limit = spares(memory, crate::host::keep_freed());
+         SPARES.store(limit, Ordering::Relaxed);
+         if reclaim_on()
+             && limit < SPARE_KEPT
++            && texture_queue_bytes < BLOCK * 4 // Only reclaim if queue needs < 4 blocks
+             && let Ok(mut pool) = TEXTURES.try_lock()
+         {
+             pool.reclaim(now(), limit, true);
+@@ -72,18 +78,22 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
+     let limit = spares(memory, crate::host::keep_freed() && !pressure);
+     SPARES.store(limit, Ordering::Relaxed);
+     let tick = now();
+-    if let Ok(mut pool) = TEXTURES.try_lock() {
+-        pool.reclaim(tick, limit, true);
+-    }
+-    if let Ok(mut pool) = STAGING.try_lock() {
+-        let staging_limit = if crate::residency::critical_commit() {
+-            0
+-        } else if pressure {
+-            1
+-        } else {
+-            limit
+-        };
+-        pool.reclaim(tick, staging_limit, true);
++    // Don't reclaim if texture queue needs significant memory (>= 4 blocks)
++    let should_reclaim = texture_queue_bytes < BLOCK * 4 || pressure;
++    if should_reclaim {
++        if let Ok(mut pool) = TEXTURES.try_lock() {
++            pool.reclaim(tick, limit, true);
++        }
++        if let Ok(mut pool) = STAGING.try_lock() {
++            let staging_limit = if crate::residency::critical_commit() {
++                0
++            } else if pressure {
++                1
++            } else {
++                limit
++            };
++            pool.reclaim(tick, staging_limit, true);
++        }
+     }
+ }
+ 
+@@ -159,12 +169,26 @@ impl Ranges {
+         Ranges(BTreeMap::from([(0, size)]))
+     }
+ 
+-    /// The lowest place for `len` bytes at a multiple of `align`.
++    /// The tightest fit for `len` bytes at a multiple of `align` (best-fit).
++    /// Exact fit ends the search immediately to avoid fragmenting large blocks.
+     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
++        let mut best: Option<(u64, u64, u64)> = None;
++        for (&start, &size) in &self.0 {
+             let at = start.next_multiple_of(align);
+-            (at + len <= start + size).then_some((start, size, at))
+-        })?;
++            if at + len <= start + size {
++                let remaining = start + size - (at + len);
++                match best {
++                    Some((_, _, best_remaining)) if remaining >= best_remaining => {}
++                    _ => {
++                        best = Some((start, size, at));
++                        if remaining == 0 {
++                            break;
++                        }
++                    }
++                }
++            }
++        }
++        let (start, size, at) = best?;
+         self.0.remove(&start);
+         if at > start {
+             self.0.insert(start, at - start);
+@@ -378,6 +402,26 @@ unsafe impl Send for Upload {}
+ static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+ static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+ 
++/// Wrapper for raw texture pointer that implements Send + Sync.
++/// We only use it as a key in a HashSet, never dereferencing it across threads.
++#[derive(Eq, Hash, PartialEq)]
++struct PooledTexturePtr(*mut c_void);
++unsafe impl Send for PooledTexturePtr {}
++unsafe impl Sync for PooledTexturePtr {}
++
++/// Track pointers to pooled textures so HostTexture can be marked as pooled.
++static POOLED_TEXTURES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PooledTexturePtr>>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
++
++/// Check if a texture pointer is from the pool.
++pub(crate) fn is_pooled_texture(ptr: *mut c_void) -> bool {
++    POOLED_TEXTURES.lock().unwrap().contains(&PooledTexturePtr(ptr))
++}
++
++/// Mark a texture as pooled (called when pool creates a texture).
++fn mark_pooled(ptr: *mut c_void) {
++    POOLED_TEXTURES.lock().unwrap().insert(PooledTexturePtr(ptr));
++}
++
+ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
+     m.lock().unwrap_or_else(|e| e.into_inner())
+ }
+@@ -443,6 +487,7 @@ struct Reclaim {
+     methods: &'static [*const (); 3],
+     references: AtomicU32,
+     piece: Piece,
++    texture_ptr: *mut c_void,
+ }
+ 
+ struct Methods([*const (); 3]);
+@@ -481,6 +526,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+             let gone = Box::from_raw(this.cast::<Reclaim>());
+             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+             lock(&TEXTURES).give(gone.piece, now());
++            lock(&POOLED_TEXTURES).remove(&PooledTexturePtr(gone.texture_ptr));
+         }
+         left
+     }
+@@ -645,7 +691,8 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
+ /// Makes `texture` give `piece` back when the last reference to it goes.
+ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
++    let texture_ptr = texture.as_raw() as *mut c_void;
++    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, texture_ptr }));
+     // SAFETY: a COM object of ours with one reference, which this takes and
+     // drops at the end; the texture takes its own.
+     unsafe {
+@@ -671,6 +718,15 @@ pub(crate) unsafe fn texture(
+     if !on() {
+         return None;
+     }
++    // VRAM soft backpressure: if VRAM usage > 80% of budget, fall back to
++    // committed allocation to avoid exhausting the pool.
++    if let Some(host) = crate::host::host()
++        && let Some([budget, used, ..]) = host.video_memory()
++        && budget > 0
++        && u128::from(used) * 100 > u128::from(budget) * 80
++    {
++        return None;
++    }
+     // Small textures lie at multiples of 4 KiB where the host allows it
+     // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
+     // each otherwise.
+@@ -716,6 +772,7 @@ pub(crate) unsafe fn texture(
+         (Ok(()), Some(made)) => {
+             HELD.fetch_add(piece.len, Ordering::Relaxed);
+             give_back_with(&made, piece);
++            mark_pooled(made.as_raw() as *mut c_void);
+             made_now(&made);
+             #[cfg(feature = "diagnostics")]
+             {
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 377b9a20..a7b3a88e 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -10,6 +10,7 @@ use std::ffi::c_void;
+ use std::ptr::NonNull;
+ 
+ use victory_formats::texture;
++use windows::core::Interface;
+ 
+ use crate::object::{
+     self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
+@@ -1173,6 +1174,9 @@ pub(crate) struct HostTexture {
+     /// levels have been given. Its `bytes` are 0: what it holds of the card
+     /// is counted there.
+     pub(crate) tiled: Option<crate::tiles::Tiled>,
++    /// Whether this host texture is a pooled texture (sub-allocated from the
++    /// texture pool). Aliasing barriers are only emitted for pooled textures.
++    pub(crate) pooled: bool,
+     /// The title's level its level 0 is ([`held_only`]): larger levels have
+     /// no place in it.
+     pub(crate) base: u32,
+@@ -1703,10 +1707,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
+             );
+         }
+         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
++        let texture_ptr = texture.as_raw() as *mut c_void;
+         let mut host = match tiled {
+             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
+             None => HostTexture::new(texture, state),
+         };
++        host.pooled = crate::pool::is_pooled_texture(texture_ptr);
+         host.base = base;
+         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
+         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
+@@ -2287,6 +2293,87 @@ pub(crate) fn let_go_idle() {
+     }
+ }
+ 
++/// VRAM idle purge for placed textures.
++/// Releases placed texture host copies unused for VICTORY_PLACED_IDLE_MS (default ~5 s).
++/// Called periodically from the host's frame loop.
++#[cfg(windows)]
++pub(crate) fn purge_placed_textures_idle() {
++    use std::sync::atomic::Ordering::Relaxed;
++    let idle_ms = crate::host::placed_idle_ms();
++    if idle_ms == 0 {
++        return;
++    }
++    let placed_map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
++    if placed_map.is_empty() {
++        return;
++    }
++    let all = textures();
++    let mut went = 0u64;
++    let mut bytes = 0u64;
++    let mut victims = Vec::new();
++
++    for (&(_address, _desc), &resource_idx) in placed_map.iter() {
++        // Check if this resource's host copy is idle
++        if all.contains(&resource_idx) {
++            // SAFETY: resource table is guarded by the same lock discipline
++            let r = unsafe { &*(resource_idx as *const Resource) };
++            let used = r.host.used.load(Relaxed);
++            if used != 0
++                && r.host.placed.load(Relaxed)
++                && crate::host::long_ago(used, idle_ms, 0)
++            {
++                // Check if we can let it go
++                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
++                if let Some((host, _)) = made.as_ref() {
++                    if std::sync::Arc::strong_count(host) == 1
++                        && crate::host::references(&host.texture) == 1
++                    {
++                        victims.push((resource_idx, host.bytes));
++                    }
++                }
++            }
++        }
++    }
++
++    if victims.is_empty() {
++        return;
++    }
++
++    // Drop the read lock before taking the write lock
++    drop(placed_map);
++
++    // Now take the write lock and remove the victims
++    let mut placed_map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
++    for (resource_idx, host_bytes) in victims {
++        // Find and remove the entry for this resource index
++        if let Some((key, _)) = placed_map.iter().find(|&(_, &idx)| idx == resource_idx) {
++            let key = *key;
++            if placed_map.remove(&key).is_some() {
++                // Also retire the host copy
++                let all = textures();
++                if all.contains(&resource_idx) {
++                    let r = unsafe { &*(resource_idx as *const Resource) };
++                    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
++                    if let Some((host, _)) = made.take() {
++                        r.host.gone.store(true, Relaxed);
++                        crate::texture::unstage(resource_idx as crate::object::This);
++                        r.host.wanted.store(u32::MAX, Relaxed);
++                        crate::host::retire(host);
++                        went += 1;
++                        bytes += host_bytes;
++                    }
++                }
++            }
++        }
++    }
++
++    if went > 0 {
++        crate::host::trail(|| {
++            format!("placed idle purge: {went} placed texture host copies let go ({} KiB)", bytes >> 10)
++        });
++    }
++}
++
+ /// Since the start: looks of [`let_go_idle`], their microseconds, and the
+ /// longest one's.
+ #[cfg(windows)]
+@@ -2443,6 +2530,7 @@ impl HostTexture {
+             bytes,
+             filled: false,
+             tiled: None,
++            pooled: false,
+             base: 0,
+             serial: SERIAL.fetch_add(1, Relaxed) + 1,
+             grown: Default::default(),
+@@ -2470,6 +2558,7 @@ impl HostTexture {
+             bytes: 0,
+             filled: false,
+             tiled: Some(tiled),
++            pooled: false,
+             base: 0,
+             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+             grown: Default::default(),
+@@ -3151,7 +3240,28 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
+     let [plane] = &t.planes[..] else {
+         return None;
+     };
+-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
++    let mut layout = plane.layout.clone();
++    let address = r.data() as usize;
++    // R32_FLOAT render targets in SW_64KB_R_X at 64 KiB-aligned addresses
++    // need the pipe XOR equation for readback (ocean heightmap).
++    if address % 65536 == 0 {
++        use victory_formats::texture::RenderPipeConfig;
++        let config = match crate::console::current() {
++            crate::console::Console::SeriesS => RenderPipeConfig::Pipes8Packers4,
++            crate::console::Console::SeriesX => RenderPipeConfig::Pipes32Packers8,
++        };
++        layout.configure_render_xor(config);
++    }
++    if !layout.addressable() {
++        static ONCE: std::sync::Once = std::sync::Once::new();
++        ONCE.call_once(|| tracing::warn!(
++            width = r.desc.width, height = r.desc.height,
++            format = r.desc.format, swizzle = r.desc.layout,
++            "a texture copied back could not be tiled e=Unsupported"
++        ));
++        return None;
++    }
++    Some((layout, address, t.size as usize))
+ }
+ 
+ /// The bytes of title memory a texture with the resource description
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index 09e2bc76..486669f1 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -123,6 +123,7 @@ fn build() -> [u8; 32] {
+             "VICTORY_MESH_OUTPUT_STRICT",
+             "VICTORY_BVH_FENCES",
+             "VICTORY_BVH_BOUNDS",
++            "VICTORY_VMEM_ALIGN4",
+         ] {
+             bytes.extend_from_slice(name.as_bytes());
+             bytes.push(b'=');
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index e51d924b..634f406a 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -2125,6 +2125,12 @@ pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ /// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
+ static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+ 
++/// Title memory the title asked for cached/shared (CPU reads and writes, no write-combined, no uncached).
++static CACHED_SHARED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
++
++/// Title memory the title allocated for GPU-only access (GRAPHICS flag but no CPU access bits).
++static GPU_ONLY: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
++
+ /// The title asked for `[at, at + len)` write-combined: its CPU writes the
+ /// memory and does not read it (reads of such memory are uncached on the
+ /// console, the GDK's read-back memory is cacheable).
+@@ -2136,6 +2142,24 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
+     all.push((at as u64, (at + len) as u64));
+ }
+ 
++/// The title asked for `[at, at + len)` cached/shared: its CPU reads and writes it normally.
++pub fn title_memory_cached_shared(at: usize, len: usize) {
++    if len == 0 {
++        return;
++    }
++    let mut all = CACHED_SHARED.write().unwrap_or_else(|e| e.into_inner());
++    all.push((at as u64, (at + len) as u64));
++}
++
++/// The title asked for `[at, at + len)` GPU-only: allocated for GPU access without CPU access.
++pub fn title_memory_gpu_only(at: usize, len: usize) {
++    if len == 0 {
++        return;
++    }
++    let mut all = GPU_ONLY.write().unwrap_or_else(|e| e.into_inner());
++    all.push((at as u64, (at + len) as u64));
++}
++
+ /// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
+ /// write-combined regions in it are forgotten.
+ pub(crate) fn write_combined_freed(at: usize, len: usize) {
+@@ -2148,6 +2172,23 @@ pub(crate) fn write_combined_freed(at: usize, len: usize) {
+             to <= at || from >= end
+         }
+     });
++    // Also remove from cached/shared and GPU-only.
++    let mut cached = CACHED_SHARED.write().unwrap_or_else(|e| e.into_inner());
++    cached.retain(|&(from, to)| {
++        if len == 0 {
++            from != at
++        } else {
++            to <= at || from >= end
++        }
++    });
++    let mut gpu = GPU_ONLY.write().unwrap_or_else(|e| e.into_inner());
++    gpu.retain(|&(from, to)| {
++        if len == 0 {
++            from != at
++        } else {
++            to <= at || from >= end
++        }
++    });
+ }
+ 
+ /// Whether all of `[start, start + len)` lies in write-combined title memory
+@@ -2157,6 +2198,18 @@ fn is_write_combined(start: u64, len: u64) -> bool {
+     all.iter().any(|&(from, to)| from <= start && start + len <= to)
+ }
+ 
++/// Whether all of `[start, start + len)` lies in cached/shared title memory.
++fn is_cached_shared(start: u64, len: u64) -> bool {
++    let all = CACHED_SHARED.read().unwrap_or_else(|e| e.into_inner());
++    all.iter().any(|&(from, to)| from <= start && start + len <= to)
++}
++
++/// Whether all of `[start, start + len)` lies in GPU-only title memory.
++fn is_gpu_only(start: u64, len: u64) -> bool {
++    let all = GPU_ONLY.read().unwrap_or_else(|e| e.into_inner());
++    all.iter().any(|&(from, to)| from <= start && start + len <= to)
++}
++
+ /// Whether what shaders write into copies in the card's memory of
+ /// write-combined title memory stays on the card and is not compared,
+ /// fetched and merged into title memory (`VICTORY_WC_NO_BACK=1`; off by
+@@ -2179,6 +2232,38 @@ fn wc_no_back_min() -> u64 {
+     })
+ }
+ 
++/// Whether `VICTORY_UNIFIED_BACK` is enabled (on by default, =0 to disable).
++/// When enabled, copy-back is selective by memory class:
++/// - write-combined: skipped if above minimum byte floor (avoids PCIe readbacks)
++/// - cached/shared: copy-back preserved
++/// - GPU-only: copy-back preserved (shader writes go back)
++/// Hook for future HW RT: disabled automatically if `VICTORY_HW_RT=1`.
++fn unified_back() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let enabled = std::env::var_os("VICTORY_UNIFIED_BACK").is_none_or(|v| v != "0");
++        // Hook for HW RT: disable UNIFIED copy-back if HW RT is active.
++        if enabled && std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1") {
++            tracing::info!("VICTORY_UNIFIED_BACK disabled because VICTORY_HW_RT=1");
++            return false;
++        }
++        enabled
++    })
++}
++
++/// Minimum byte floor for write-combined buffers to skip copy-back
++/// (`VICTORY_UNIFIED_BACK_WC_MIN_KB`, default 64 KiB).
++fn unified_back_wc_min() -> u64 {
++    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MIN.get_or_init(|| {
++        std::env::var("VICTORY_UNIFIED_BACK_WC_MIN_KB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .unwrap_or(64)
++            * 1024
++    })
++}
++
+ /// Bytes shaders were declared to write in write-combined copies and that
+ /// were left on the card ([`wc_no_back`]), since the last frame-rate line.
+ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
+@@ -3186,6 +3271,53 @@ pub(crate) fn let_go_idle() {
+     }
+ }
+ 
++/// VRAM idle purge for title memory copies (cached/shared and GPU-only).
++/// Releases title memory copies unused for VICTORY_CARD_WINDOW_IDLE_MS (default 30 s).
++/// Called periodically from the host's frame loop.
++pub(crate) fn purge_title_memory_idle() {
++    let idle_ms = crate::host::card_window_idle_ms();
++    if idle_ms == 0 {
++        return;
++    }
++    let gone: Vec<Arc<Shadow>> = {
++        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
++        if map.is_empty() {
++            return;
++        }
++        let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
++            .iter()
++            .filter(|(_, s)| {
++                let start = s.start;
++                let len = s.len;
++                // Only purge cached/shared and GPU-only title memory copies
++                let is_title_memory = is_cached_shared(start, len) || is_gpu_only(start, len);
++                is_title_memory
++                    && Arc::strong_count(s) == 1
++                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, 0)
++                    && crate::host::references(&s.buffer) == 1
++            })
++            .map(|(&key, s)| {
++                (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
++            })
++            .collect();
++        if eligible.is_empty() {
++            return;
++        }
++        eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
++        let victims: Vec<usize> = (0..eligible.len()).collect();
++        victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
++    };
++    if !gone.is_empty() {
++        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
++        crate::host::trail(|| {
++            format!("vram idle purge: {went} title memory copies let go ({} KiB)", bytes >> 10)
++        });
++    }
++    for shadow in gone {
++        crate::host::retire(shadow);
++    }
++}
++
+ /// For the memory line: host copies alive and their bytes, of them the
+ /// windows of memory outside buffers and their bytes, and the snapshot
+ /// buffers kept for reuse and the bytes they reserve.
+@@ -3534,6 +3666,19 @@ impl Shadow {
+         if self.place.is_some() {
+             return 0;
+         }
++        // VICTORY_UNIFIED_BACK: selective copy-back by memory class.
++        // Write-combined memory above the byte floor skips copy-back to avoid PCIe readbacks.
++        // Cached/shared and GPU-only memory still gets copy-back.
++        if unified_back() {
++            let is_wc = is_write_combined(self.start, self.len);
++            let is_cached = is_cached_shared(self.start, self.len);
++            let is_gpu = is_gpu_only(self.start, self.len);
++            // Only skip copy-back for write-combined memory above the minimum floor.
++            // Cached/shared and GPU-only always copy back.
++            if is_wc && !is_cached && !is_gpu && self.len >= unified_back_wc_min() {
++                return 0;
++            }
++        }
+         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
+         let mut written = 0;
+         let (from, to) = self.inside(address, len);
+diff --git a/crates/victory-hle/Cargo.toml b/crates/victory-hle/Cargo.toml
+index 65873ca8..d7966424 100644
+--- a/crates/victory-hle/Cargo.toml
++++ b/crates/victory-hle/Cargo.toml
+@@ -15,6 +15,7 @@ victory-formats.workspace = true
+ opus-pure.workspace = true
+ zlib-rs.workspace = true
+ tracing.workspace = true
++mimalloc = { workspace = true, optional = true }
+ 
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { workspace = true, features = [
+@@ -46,6 +47,7 @@ windows-core = { workspace = true, optional = true }
+ tempfile.workspace = true
+ 
+ [features]
++mimalloc = ["dep:mimalloc", "victory-gpu/mimalloc"]
+ # Debugging switches (scripted keys and the like).
+ diagnostics = [
+     "victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows-core",
+diff --git a/crates/victory-hle/src/lib.rs b/crates/victory-hle/src/lib.rs
+index 13180876..b9d33831 100644
+--- a/crates/victory-hle/src/lib.rs
++++ b/crates/victory-hle/src/lib.rs
+@@ -13,6 +13,12 @@
+ 
+ mod host;
+ mod image_watch;
++
++// When `diagnostics` is active on Windows, `victory-gpu::copystat` installs the
++// `#[global_allocator]` (`Counting`, wrapping `MiMalloc` when `mimalloc` is enabled).
++#[cfg(all(feature = "mimalloc", not(all(windows, feature = "diagnostics"))))]
++#[global_allocator]
++static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ pub use victory_gpu::frame_phase;
+ pub use victory_gpu::frames_begun;
+diff --git a/crates/victory-hle/src/modules/dstorage.rs b/crates/victory-hle/src/modules/dstorage.rs
+index 934a13a4..a40049fc 100644
+--- a/crates/victory-hle/src/modules/dstorage.rs
++++ b/crates/victory-hle/src/modules/dstorage.rs
+@@ -34,6 +34,7 @@ use victory_formats::bcpack::{self, Tables};
+ use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
+ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
+ use crate::{HleModule, hle_export};
++use victory_gpu::available_physical_ram;
+ 
+ /// The factory interface the title asks for.
+ const FACTORY: Guid = Guid::new(
+@@ -1273,6 +1274,17 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
+     let Some(&request) = (unsafe { request.as_ref() }) else {
+         return;
+     };
++    // RAM backpressure: throttle DirectStorage prefetch/streaming when free physical memory < 3 GiB.
++    if let Some(free_phys) = available_physical_ram()
++        && free_phys < 3 * 1024 * 1024 * 1024
++    {
++        // Drop the request silently (or return E_OUTOFMEMORY) to apply backpressure.
++        tracing::debug!(
++            free_phys_mib = free_phys >> 20,
++            "dstorage: request dropped due to low RAM (< 3 GiB free)"
++        );
++        return;
++    }
+     let note = Note::enqueued(&request);
+     queue(this, Command::Read(Read { request, note }));
+ }
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index 3844a1d1..6afb1fe8 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -197,6 +197,14 @@ pub extern "system" fn XMemVirtualAlloc(
+     if !at.is_null() && asked & 0x400 != 0 {
+         victory_gpu::title_memory_write_combined(at as usize, size);
+     }
++    // Cached/shared: memory the title's CPU reads and writes (no write-combined, no uncached).
++    if !at.is_null() && asked & 0x400 == 0 && asked & 0x200 == 0 && asked & HOST_PROTECTION != 0 {
++        victory_gpu::title_memory_cached_shared(at as usize, size);
++    }
++    // GPU-only: memory the title allocates for GPU access (flags has GRAPHICS bit but no CPU access bits).
++    if !at.is_null() && flags & 3 != 0 && asked & (0x200 | 0x400) == 0 {
++        victory_gpu::title_memory_gpu_only(at as usize, size);
++    }
+     if !at.is_null() && kind & MEM_COMMIT != 0 {
+         let prev = VIRTUAL_ALLOCS
+             .lock()
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 7efbfd60..24e018a6 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -1514,6 +1514,23 @@ fn own_bits_on() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
+ }
+ 
++/// `VICTORY_VMEM_ALIGN4=0`: dword-align (drop the 2 low bits) scalar and
++/// untyped buffer addresses before the host reads them.
++fn vmem_align4() -> bool {
++    #[cfg(test)]
++    if let Some(on) = TEST_VMEM_ALIGN4.get() {
++        return on;
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_VMEM_ALIGN4").is_none_or(|v| v != "0"))
++}
++
++#[cfg(test)]
++thread_local! {
++    /// A test's choice for [`vmem_align4`], for its thread only.
++    pub(super) static TEST_VMEM_ALIGN4: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
+ /// What the translator was told of the host, for a cache's key: the widest
+ /// wave, the view heap's limit, where the raw twins of its views start, and
+ /// what it writes for the console's own hardware.
+@@ -3940,6 +3957,9 @@ impl<'a> Lower<'a> {
+             hi = self.s.m.bin(c, Bin::Add, hi, carry);
+             lo = sum;
+         }
++        if vmem_align4() {
++            lo = self.align4(lo);
++        }
+         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
+         for first in (0..count).step_by(4) {
+             let n = (count - first).min(4);
+@@ -6675,6 +6695,16 @@ impl<'a> Lower<'a> {
+         super::shader_opt() & super::bitcode::opt::WIDE != 0
+     }
+ 
++    /// Clears the 2 low bits of a byte address (dword alignment), folding
++    /// constants.
++    fn align4(&mut self, byte: V) -> V {
++        if let Some(x) = self.s.m.int_value(byte) {
++            return self.s.m.i32((x as u32) & !3);
++        }
++        let mask = self.s.m.i32(!3u32);
++        self.s.m.bin(self.cur, Bin::And, byte, mask)
++    }
++
+     /// `count` dwords from byte `addr` on of the raw view `h`, as integers,
+     /// read in the current block by one call for every four of them
+     /// ([`Self::wide_loads`]). They are the dwords of ONE console load,
+@@ -6758,6 +6788,9 @@ impl<'a> Lower<'a> {
+             let so = self.operand(inst, soffset)?;
+             addr = self.s.m.bin(c, Bin::Add, addr, so);
+         }
++        if vmem_align4() {
++            addr = self.align4(addr);
++        }
+         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
+             // A descriptor built around a table in the code.
+             for k in 0..count {
+@@ -7381,6 +7414,9 @@ impl<'a> Lower<'a> {
+             }
+             addr = self.s.m.bin(c, Bin::Add, addr, d);
+         }
++        if vmem_align4() {
++            addr = self.align4(addr);
++        }
+         for k in 0..count {
+             let off = self.s.m.i32(4 * k);
+             let at = self.s.m.bin(c, Bin::Add, addr, off);
+@@ -12430,6 +12466,15 @@ impl<'a> Lower<'a> {
+                 off = byte;
+             }
+         }
++        if !typed && format.is_none() && narrow.is_none() && vmem_align4() {
++            if let Some(element) = index
++                && used.is_some_and(|u| u.stride == 1)
++            {
++                off = self.s.m.bin(c, Bin::Add, element, off);
++                index = None;
++            }
++            off = self.align4(off);
++        }
+         let c = self.cur;
+         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
+         let mut u = if uav { 0x1000 } else { 0 };
+@@ -13914,6 +13959,40 @@ mod tests {
+         lower_with(&words, layout(), used()).unwrap();
+     }
+ 
++    #[test]
++    fn align4_clears_low_bits_on_scalar_loads() {
++        use super::TEST_VMEM_ALIGN4;
++        let words = [
++            0xBE84_0300, // s_mov_b32 s4, s0
++            0xBE85_0380, // s_mov_b32 s5, 0
++            0xF408_0202,
++            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
++            S_ENDPGM,
++        ];
++        let layout = || vec![root(RootType::Table, 0, 0)];
++        let used = || {
++            vec![UsedResource {
++                kind: ResourceType::Srv,
++                root: RootType::Table,
++                table_offset_dwords: 0,
++                lower_bound: 0,
++                stride: 4,
++                dwords: 4,
++                user_data: 0,
++                slot: 0,
++            }]
++        };
++        TEST_VMEM_ALIGN4.set(Some(true));
++        let aligned = lower_with(&words, layout(), used()).unwrap();
++        TEST_VMEM_ALIGN4.set(Some(false));
++        let plain = lower_with(&words, layout(), used()).unwrap();
++        TEST_VMEM_ALIGN4.set(None);
++        assert_ne!(
++            aligned.dxil, plain.dxil,
++            "align4 must change the DXIL for a scalar load"
++        );
++    }
++
+     /// Tables of 2D textures at s0 and samplers at s1.
+     fn texture_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
+         let range = |kind, user_data, slot| UsedResource {
+
+

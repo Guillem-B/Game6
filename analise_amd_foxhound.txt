@@ -1,0 +1,760 @@
+﻿==================== Game6 - Check mimalloc ====================
+
+
+==================== victory-amd - Log (25) ====================
+b5942bb README: full keyboard and mouse map, advanced switches
+5d46d66 v2026.11.30.7: FSR and frame generation at ultrawide sizes on Series X; Ultrawide off by default
+17460c9 v2026.11.30.6: frame generation on RX 6000/7000 falls back to FSR 3 FG; Upscale quality greyed out on Series S
+2dc89da v2026.11.30.5: frame gen setting kept across updates, FSR 4 by default on RX 6000/7000, Resolution works, less VRAM
+cc8a3e2 Merge pull request #3 from Daniel333313131/fix/replay-not-resident (docs/fork-ray-tracing.md stays removed as on main)
+4295061 Merge pull request #33 from MJ26gaming/pr/rehydrate-prep
+09de6bf Merge pull request #32 from MJ26gaming/pr/bvh-size-copy
+599d9ae scripts/play.ps1: keep VICTORY_FIDELITYFX_DIR when clearing inherited VICTORY_* values
+7b291bf v2026.11.30.4: phone calls and other filtered audio play again
+eb7ca47 v2026.11.30.3: steadier frames, keyboard and mouse driving, ultrawide, FSR 4 on RDNA2/3
+a5e58c7 VICTORY_REHYDRATE_PREP=1: the builder's unpack calls make their geometry ready first (off by default)
+484955d VICTORY_BVH_SIZE_COPY: the title's copies of the builder's compacted sizes are done behind their list
+2cf103c Launcher: say that Performance mode turns FSR and frame gen off on Series X
+24d898f Launcher v2026.11.30.2: always-visible window, error console, full save replace on import
+72e51f8 Add the release launcher (VIctory.ps1) as shipped in v2026.11.30.1
+ecd57c1 Fix low-commit slowdown, upload pooling, mouse look, warm, Windows 10 crash
+803a301 Sync the published source with the current runtime
+d7a59f6 Replay: leave out CREATE_NOT_RESIDENT, so captures with the builder replay
+def4380 Community setup: bug report form, contributing guide, Discussions link
+2b88c2e VIctory AMD: AMD RDNA2/3/4-tuned VIctory fork
+
+==================== victory-amd - Check mimalloc ====================
+
+C:\Users\Guilherme\AppData\Local\Temp\victory_amd_foxhound\victory-amd\apps\victory\Cargo.toml:28:default = 
+["mimalloc"]
+C:\Users\Guilherme\AppData\Local\Temp\victory_amd_foxhound\victory-amd\apps\victory\Cargo.toml:29:# mimalloc as the 
+allocator underneath (faster than the Windows heap in the submit hot paths).
+C:\Users\Guilherme\AppData\Local\Temp\victory_amd_foxhound\victory-amd\apps\victory\Cargo.toml:30:mimalloc = 
+["victory-hle/mimalloc"]
+
+==================== victory-amd - Presets ====================
+--- 4_Safe_Mode_8GB_12GB_VRAM.bat ---
+@echo off
+setlocal
+REM ============================================================================
+REM  PRESET 4: Safe Mode / 8-12 GB VRAM (Maximum Stability)
+REM  Strictest VRAM & Commit budgets, NVMe physical pages, full descriptor
+REM  page scans, VSync ON â€” use if you have 8-12 GB VRAM or flicker issues.
+REM ============================================================================
+for %%I in ("%~dp0..") do set "ROOT=%%~fI"
+if not exist "%ROOT%\config.bat" (
+    echo [ERROR] config.bat not found in "%ROOT%"!
+    pause
+    exit /b 1
+)
+call "%ROOT%\config.bat"
+if not exist "%GAME_EXE%" (
+    echo [ERROR] Edit config.bat first! Executable not found: "%GAME_EXE%"
+    pause
+    exit /b 1
+)
+if not exist "%ROOT%\cache" mkdir "%ROOT%\cache"
+if not exist "%ROOT%\data" mkdir "%ROOT%\data"
+for /f "delims==" %%V in ('set VICTORY_ 2^>nul') do set "%%V="
+
+set "VICTORY_GAME_DIR=%GAME_DIR%"
+set "VICTORY_CACHE_DIR=%ROOT%\cache"
+set "VICTORY_DATA_DIR=%ROOT%\data"
+set "VICTORY_FIDELITYFX_DIR=%ROOT%\fidelityfx"
+set "VICTORY_LOG=info"
+set "VICTORY_FSR_PC=1"
+set "VICTORY_AMBIENT=0.75"
+set "VICTORY_AMBIENT_AIR=1.5"
+set "VICTORY_AMBIENT_REFLECT=1.0"
+set "VICTORY_SCALAR_SPLITS=0"
+set "VICTORY_FIDELITYFX_FRAMEGEN=1"
+set "VICTORY_FRAMEGEN_AHEAD=1"
+set "VICTORY_FRAMEGEN_HUDLESS=1"
+set "VICTORY_ALLOW_TEARING=0"
+set "VICTORY_VSYNC=1"
+set "VICTORY_FRAME_INTERVAL_MS=16.667"
+set "VICTORY_COMPUTE_WAIT_MS=5000"
+set "VICTORY_HELPER_PRIORITY=1"
+set "VICTORY_SUBMIT_FRAMES=1"
+set "VICTORY_CARD_STEPS=2"
+set "VICTORY_PLACED_ORDER=1"
+set "VICTORY_FETCH_CHECK=1"
+set "VICTORY_TEXTURE_NO_WAIT=1"
+set "VICTORY_RELAY=2"
+set "VICTORY_WIDE_BACK=1"
+set "VICTORY_WIDE_SPIN=100"
+set "VICTORY_CARD_REHASH_RUNS=1"
+set "VICTORY_JOIN_COPIES=1"
+set "VICTORY_JOIN_BARRIERS=1"
+set "VICTORY_UP_QUEUE=1"
+set "VICTORY_INDIRECT_WINDOW=1"
+set "VICTORY_RELAY_COPY=1"
+set "VICTORY_INDIRECT_BATCH=2"
+set "VICTORY_MAP_THREADS=1"
+set "VICTORY_CARD_AWAKE=1"
+set "VICTORY_SHOW_AFTER=1"
+set "VICTORY_KEEP_SHOWN=2"
+set "VICTORY_TEXTURE_AWAY_MS=10000"
+set "VICTORY_THIN=1"
+set "VICTORY_THIN_THREADS=4"
+set "VICTORY_LAND_THREADS=3"
+set "VICTORY_LAND_SKIP=1"
+set "VICTORY_JOIN_PARTS=12"
+set "VICTORY_UPLOAD_AHEAD=1"
+set "VICTORY_HOLES_ONCE=30"
+set "VICTORY_FILE_CACHE=1"
+set "VICTORY_WC_NO_BACK=1"
+set "VICTORY_CLOSED_PLAN=1"
+set "VICTORY_PORT_JOURNAL=1"
+set "VICTORY_PORT_GUARD=1"
+REM Full page scans (zero descriptor flicker risk):
+set "VICTORY_PORT_DESCRIPTORS=0"
+set "VICTORY_LIBRARY=1"
+set "VICTORY_LIBRARY_STORE_LATER=1"
+set "VICTORY_LIBRARY_SAVE_S=60"
+set "VICTORY_PIPELINE_BOOK=1"
+set "VICTORY_PIPELINE_WORKERS=2"
+set "VICTORY_RESIDENCY=1"
+set "VICTORY_SEGMENT_TIGHT=85"
+set "VICTORY_SWEEP_ASYNC=1"
+set "VICTORY_TEXTURE_KEEP_PERCENT=40"
+set "VICTORY_TEXTURE_ROOM_PERCENT=65"
+set "VICTORY_TEXTURE_STAGE_MB=64"
+set "VICTORY_STAGING_MAX_MB=96"
+set "VICTORY_STAGING_IDLE_MS=1000"
+set "VICTORY_WINDOW_BUDGET_MB=96"
+set "VICTORY_WINDOW_IDLE_MS=2000"
+set "VICTORY_SEND_SPARE_MB=24"
+set "VICTORY_SCRATCH_SPARE_MB=16"
+set "VICTORY_READ_KEEP_MB=16"
+set "VICTORY_WAIT_RESIDENT=textures"
+set "VICTORY_CARD_BUFFERS_MIN_KB=128"
+set "VICTORY_CARD_BUFFERS_MB=768"
+set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=2048"
+set "VICTORY_KEEP_FREED=0"
+set "VICTORY_LIST_IDLE_MOST=128"
+set "VICTORY_LIST_IDLE_TRIM_S=30"
+set "VICTORY_LATE_WAIT_LISTS=128"
+set "VICTORY_BURY_LAG=4"
+set "VICTORY_SNAPSHOT_POOL=24"
+set "VICTORY_MEMORY_MAP=0"
+set "VICTORY_FILE_PHYSICAL=1"
+set "VICTORY_STAGING_BAR=0"
+set "VICTORY_SEND_BAR=0"
+set "VICTORY_SKIP_PIPELINES=240cb516c1af0bc3"
+set "VICTORY_KBM_PC=1"
+set "VICTORY_PANEL=1"
+set "VICTORY_PANEL_POS=top-right"
+
+echo ============================================================================
+echo  RAZDA4A XEN â€” Preset: Safe Mode (8-12 GB VRAM / Max Compatibility)
+echo  Strict VRAM/Commit Caps ^| NVMe Physical Pages ^| Full Descriptor Scans
+echo ============================================================================
+pushd "%ROOT%"
+start "" /WAIT /B /ABOVENORMAL "%ROOT%\RAZDA4A_XEN.exe" run --console series-s "%GAME_EXE%" --execute
+popd
+pause
+
+--- 5_Wave13_FPS_Experimental.bat ---
+@echo off
+setlocal
+REM ============================================================================
+REM  PRESET 5: Wave 13 FPS experimental (opt-in, not the default)
+REM  Balanced 16 GB block from RAZDA4A XEN.bat, plus three switches that exist
+REM  in this tree and default the other way:
+REM    VICTORY_HEAP_RECHECK=0
+REM    VICTORY_PIPELINE_WAIT_MS=16
+REM    VICTORY_LANE_CORE=1
+REM  Does not set a title-affinity variable (there is none in this tree).
+REM  Does not enable renderer port 1, in-place buffers, or a GPU detile.
+REM  Does not lower VICTORY_COMPUTE_WAIT_MS (stays 5000, character faces).
+REM  Run warm_shaders.bat once before the first session. It already calls
+REM  RAZDA4A_XEN.exe warm --used --jobs 6. A 16 ms pipeline budget drops a
+REM  draw whose pipeline is not ready yet.
+REM  Select the same three switches from the launcher as profile wave13_fps,
+REM  or run this file directly. The default profile stays balanced.
+REM ============================================================================
+for %%I in ("%~dp0..") do set "ROOT=%%~fI"
+if not exist "%ROOT%\config.bat" (
+    echo [ERROR] config.bat not found in "%ROOT%"!
+    pause
+    exit /b 1
+)
+call "%ROOT%\config.bat"
+if not exist "%GAME_EXE%" (
+    echo [ERROR] Edit config.bat first! Executable not found: "%GAME_EXE%"
+    pause
+    exit /b 1
+)
+if not exist "%ROOT%\cache" mkdir "%ROOT%\cache"
+if not exist "%ROOT%\data" mkdir "%ROOT%\data"
+if not exist "%ROOT%\logs" mkdir "%ROOT%\logs"
+for /f "delims==" %%V in ('set VICTORY_ 2^>nul') do set "%%V="
+
+set "VICTORY_GAME_DIR=%GAME_DIR%"
+set "VICTORY_CACHE_DIR=%ROOT%\cache"
+set "VICTORY_DATA_DIR=%ROOT%\data"
+set "VICTORY_FIDELITYFX_DIR=%ROOT%\fidelityfx"
+set "VICTORY_LOG=info"
+set "VICTORY_LOG_FILE=%ROOT%\logs\last_run.log"
+set "VICTORY_FSR_PC=1"
+set "VICTORY_AMBIENT=0.75"
+set "VICTORY_AMBIENT_AIR=1.5"
+set "VICTORY_AMBIENT_REFLECT=1.0"
+set "VICTORY_SCALAR_SPLITS=0"
+set "VICTORY_FIDELITYFX_FRAMEGEN=1"
+set "VICTORY_FRAMEGEN_AHEAD=1"
+set "VICTORY_FRAMEGEN_HUDLESS=1"
+set "VICTORY_ALLOW_TEARING=1"
+set "VICTORY_VSYNC=0"
+set "VICTORY_FRAME_INTERVAL_MS=16.667"
+set "VICTORY_COMPUTE_WAIT_MS=5000"
+set "VICTORY_COMPUTE_LATE_WAIT_MS=400"
+set "VICTORY_HELPER_PRIORITY=1"
+set "VICTORY_SUBMIT_FRAMES=2"
+set "VICTORY_CARD_STEPS=2"
+set "VICTORY_PLACED_ORDER=1"
+set "VICTORY_FETCH_CHECK=1"
+set "VICTORY_TEXTURE_NO_WAIT=1"
+set "VICTORY_TEXTURE_LOOK_MS=350"
+set "VICTORY_RELAY=2"
+set "VICTORY_WIDE_BACK=1"
+set "VICTORY_WIDE_SPIN=100"
+set "VICTORY_CARD_REHASH_RUNS=1"
+set "VICTORY_JOIN_COPIES=1"
+set "VICTORY_JOIN_BARRIERS=1"
+set "VICTORY_UP_QUEUE=1"
+set "VICTORY_INDIRECT_WINDOW=0"
+set "VICTORY_RELAY_COPY=1"
+set "VICTORY_INDIRECT_BATCH=1"
+set "VICTORY_MAP_THREADS=1"
+set "VICTORY_CARD_AWAKE=1"
+set "VICTORY_SHOW_AFTER=1"
+set "VICTORY_KEEP_SHOWN=2"
+set "VICTORY_TEXTURE_AWAY_MS=10000"
+set "VICTORY_THIN=1"
+set "VICTORY_THIN_THREADS=4"
+set "VICTORY_LAND_THREADS=3"
+set "VICTORY_LAND_SKIP=1"
+set "VICTORY_JOIN_PARTS=16"
+set "VICTORY_UPLOAD_AHEAD=1"
+set "VICTORY_HOLES_ONCE=30"
+set "VICTORY_FILE_CACHE=1"
+set "VICTORY_WC_NO_BACK=1"
+set "VICTORY_CLOSED_PLAN=1"
+set "VICTORY_PORT_JOURNAL=1"
+set "VICTORY_PORT_GUARD=1"
+set "VICTORY_PORT_DESCRIPTORS=1"
+set "VICTORY_SWEEP_ASYNC=1"
+set "VICTORY_LIBRARY=1"
+set "VICTORY_LIBRARY_STORE_LATER=1"
+set "VICTORY_LIBRARY_SAVE_S=60"
+set "VICTORY_PIPELINE_BOOK=1"
+set "VICTORY_PIPELINE_WORKERS=4"
+set "VICTORY_RESIDENCY=1"
+set "VICTORY_SEGMENT_TIGHT=92"
+set "VICTORY_STAGING_IDLE_MS=1500"
+set "VICTORY_WINDOW_IDLE_MS=2500"
+set "VICTORY_SCRATCH_SPARE_MB=16"
+set "VICTORY_READ_KEEP_MB=16"
+set "VICTORY_WAIT_RESIDENT=textures"
+set "VICTORY_KEEP_FREED=0"
+set "VICTORY_LIST_IDLE_MOST=1024"
+set "VICTORY_LIST_IDLE_TRIM_S=60"
+set "VICTORY_LATE_WAIT_LISTS=160"
+set "VICTORY_BURY_LAG=4"
+set "VICTORY_SNAPSHOT_POOL=32"
+set "VICTORY_MEMORY_MAP=0"
+set "VICTORY_FILE_PHYSICAL=auto"
+set "VICTORY_STAGING_BAR=0"
+set "VICTORY_SEND_BAR=0"
+
+REM === Wave 13 experimental (opt-in deltas) ===
+set "VICTORY_HEAP_RECHECK=0"
+set "VICTORY_PIPELINE_WAIT_MS=16"
+set "VICTORY_LANE_CORE=1"
+set "VICTORY_THIN_THREADS=6"
+set "VICTORY_WC_KEEP_STORES=1"
+
+REM === RDNA4 crash-shader shield + overlay ===
+set "VICTORY_SKIP_PIPELINES=240cb516c1af0bc3"
+set "VICTORY_KBM_PC=1"
+set "VICTORY_PANEL=1"
+set "VICTORY_PANEL_POS=top-right"
+
+echo ============================================================================
+echo  RAZDA4A XEN â€” Preset: Wave 13 FPS experimental
+echo  Heap recheck off ^| Pipeline wait 16 ms ^| Lane core on
+echo  Run warm_shaders.bat first if this is a new shader cache.
+echo ============================================================================
+pushd "%ROOT%"
+start "" /WAIT /B /ABOVENORMAL "%ROOT%\RAZDA4A_XEN.exe" run --console series-s "%GAME_EXE%" --execute
+popd
+pause
+
+==================== victory-amd - Commit 5d46d66c5a8e03770ec5071d0f586ac08ad8f1d4 ====================
+commit 5d46d66c5a8e03770ec5071d0f586ac08ad8f1d4
+Author: eikkapine <76841562+eikkapine@users.noreply.github.com>
+Date:   Mon Nov 30 21:44:36 2026 +0200
+
+    v2026.11.30.7: FSR and frame generation at ultrawide sizes on Series X; Ultrawide off by default
+    
+    - run: the ultrawide mod checks the renderer selection's stock bytes and patched nothing when FSR 4K
+      had changed them; FSR 4K now leaves them for the mod and victory.exe selects FidelityFX after it.
+      Series X at 3440x1440: PC FSR 2293x960 -> 3440x1440, FSR 4 frame generation on.
+    - launcher: Ultrawide is Off / On, Off by default (the mod can break the pause map); a saved Auto counts
+      as Off. On Series X, custom sizes keep the PC FSR and frame generation.
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+ apps/victory/src/fsr_4k.rs | 15 ++++++++++++---
+ apps/victory/src/run.rs    | 46 ++++++++++++++++++++++++++++++++++++++++++++--
+ release/VIctory.ps1        | 20 ++++++++++++--------
+ 3 files changed, 68 insertions(+), 13 deletions(-)
+
+==================== victory-amd - Commit 17460c982c26be97fd552b6de9700c8f32e69632 ====================
+commit 17460c982c26be97fd552b6de9700c8f32e69632
+Author: eikkapine <76841562+eikkapine@users.noreply.github.com>
+Date:   Mon Nov 30 20:13:28 2026 +0200
+
+    v2026.11.30.6: frame generation on RX 6000/7000 falls back to FSR 3 FG; Upscale quality greyed out on Series S
+    
+    - framegen: ML frame generation is refused at load where the driver lacks it (RX 6000/7000), so
+      the FSR 3 fallback runs; before, it waited for good (overlay FG4 WAITING)
+    - launcher: Auto frame generation is FSR 4 FG on RX 9000 only, FSR 3 FG elsewhere
+    - launcher: Upscale quality is disabled on Series S (the game picks 720p for 1080p itself)
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+ crates/victory-gpu/src/framegen.rs | 11 +++++++++++
+ release/VIctory.ps1                | 11 +++++++++--
+ 2 files changed, 20 insertions(+), 2 deletions(-)
+
+==================== victory-amd - Commit 2dc89daf52cbf37c7cb60e68a421d97045bf4a4d ====================
+commit 2dc89daf52cbf37c7cb60e68a421d97045bf4a4d
+Author: eikkapine <76841562+eikkapine@users.noreply.github.com>
+Date:   Mon Nov 30 19:05:41 2026 +0200
+
+    v2026.11.30.5: frame gen setting kept across updates, FSR 4 by default on RX 6000/7000, Resolution works, less VRAM
+    
+    - launcher: a saved option whose name changed keeps its choice (FSR 4 FG (RX 9000) is now FSR 4 FG);
+      v2026.11.30.3 reset it to Off, which halved the frames of players coming from .2 (#36)
+    - launcher: Auto upscaler and frame generation are FSR 4 on RX 6000 and newer (FSR 3 where the driver has none)
+    - launcher: Resolution other than the profile's own size renders at that size with the HUD laid out for it,
+      through the community VI-Ultrawide mod (downloaded once, hash-checked), as ultrawide does (#8)
+    - gpu: copies of title memory in the card's memory unused for 30 s go (VICTORY_CARD_WINDOW_IDLE_MS), placed
+      textures whose memory went go after 5 s: VRAM 11.7-11.8 -> 11.1 GB on the beach save, fps the same
+    - README: game folder, resolution, PlayStation controllers
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+ README.md                          |   5 +-
+ crates/victory-gpu/src/host.rs     |   1 +
+ crates/victory-gpu/src/pool.rs     |   7 +++
+ crates/victory-gpu/src/resource.rs |  61 +++++++++++++++++++-
+ crates/victory-gpu/src/shadow.rs   |  67 +++++++++++++++++++++-
+ release/VIctory.ps1                | 110 ++++++++++++++++++++++++++-----------
+ 6 files changed, 213 insertions(+), 38 deletions(-)
+
+==================== victory-amd - Commit cc8a3e2f9e14533a567cbef7c48fbed9d22f0ca0 ====================
+commit cc8a3e2f9e14533a567cbef7c48fbed9d22f0ca0
+Merge: 4295061 d7a59f6
+Author: eikkapine <76841562+eikkapine@users.noreply.github.com>
+Date:   Mon Nov 30 18:18:16 2026 +0200
+
+    Merge pull request #3 from Daniel333313131/fix/replay-not-resident (docs/fork-ray-tracing.md stays removed as on main)
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+ crates/victory-gpu/src/replay/play.rs | 62 ++++++++++++++++++++++++++++++++---
+ docs/replay.md                        |  6 +++-
+ 2 files changed, 62 insertions(+), 6 deletions(-)
+
+==================== victory-amd - Commit 42950618e0adbacc5d84f127a3c4e1b961bfee20 ====================
+commit 42950618e0adbacc5d84f127a3c4e1b961bfee20
+Merge: 09de6bf a5e58c7
+Author: Eino M├ñnty <76841562+eikkapine@users.noreply.github.com>
+Date:   Mon Nov 30 18:18:06 2026 +0200
+
+    Merge pull request #33 from MJ26gaming/pr/rehydrate-prep
+    
+    VICTORY_REHYDRATE_PREP=1: make the geometry of the builder's unpack calls ready first (opt-in)
+
+ apps/victory/src/run.rs                  |  11 ++
+ crates/victory-gpu/src/lib.rs            |   2 +
+ crates/victory-gpu/src/memory.rs         |  36 +++++
+ crates/victory-hle/src/lib.rs            |   2 +
+ crates/victory-hle/src/rehydrate_prep.rs | 231 +++++++++++++++++++++++++++++++
+ crates/victory-loader/src/windows.rs     |  29 ++++
+ 6 files changed, 311 insertions(+)
+
+==================== victory-amd - Commit 599d9aee7d25883bb538d97533f93aa68c32c79e ====================
+commit 599d9aee7d25883bb538d97533f93aa68c32c79e
+Author: eikkapine <76841562+eikkapine@users.noreply.github.com>
+Date:   Mon Nov 30 18:01:41 2026 +0200
+
+    scripts/play.ps1: keep VICTORY_FIDELITYFX_DIR when clearing inherited VICTORY_* values
+    
+    Without it the PC FSR DLLs were looked for in the game folder, not the chosen one.
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+ scripts/play.ps1 | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+==================== foxhound - Log (50) ====================
+7281175 Launcher: Recommended settings by card memory (v0.8.2 tiers) for NVIDIA and AMD
+8550b9f Launcher: Recommended keeps a steady 30 fps; 60 stays a choice (uneven in busy scenes)
+56a3241 v0.8.2: launcher defaults to DLSS Balanced and the submission CPU options; release notes
+87e8837 Merge PR #80
+f004f77 Merge PR #71
+e4838cf Merge PR #73
+e91f377 Merge PR #72
+fc0f8c1 Merge PR #77
+6c427ed Host: the bitset join of card pieces is a test's check of the batched passes' join (no dead code)
+03ab739 Shaders on NVIDIA: max/min/med3 and the legacy product in exact host forms (VICTORY_HOST_FLOAT)
+03cd747 Host: card compare/rehash spans batched into one dispatch (VICTORY_CARD_BATCH, on by default)
+4ec928a Shaders: the GPU particle emitters from models translate (widened), not dropped
+dd8c48a Refreshes: a submission guards the view memory it refreshes in one go
+e659ba8 Refresh helper count worked out once
+c671995 fsr: the swap chain made with SDK 2.3.0's DLLs too (API 3.1.7 after 4.0.0)
+a7738a4 Texture read-back: the layouts still not addressed are left to #881
+7e776fd Texture read-back: the ocean's height map in SW_64KB_R_X is tiled for each console (port of DoubleGhosty/cool_fox d9f3ea6f8)
+b7a8227 Run xtask in the invoking Cargo worktree
+81564b1 Report take-to-fault intervals in performance-counter order
+fafa3ad README: the switches VICTORY_HID_PADS and VICTORY_KEEP_AWAKE
+fb7468f Windows 10: Direct3D 12's newer runtime from a D3D12 folder; Windows 11 keeps its own
+78b140f Clippy -D warnings clean on Rust 1.98.1 (CI was red on every commit)
+c399996 Input: Sony pads over raw HID; Windows kept awake while the title runs
+24c55a8 DLSS: the mode by DLSS's scale factors when the plugin gives no size
+113ac68 Pipeline library: the empty one made from a null blob (Wine/Proton)
+c7ac1df README: DLSS on the Series S profile; how to set up the Streamline folder in the quick start
+39e33eb GPU: small unordered-access textures get their host copies with their views (the terrain's page table)
+1af17ab Submissions: the write watch asked beside the first steps (VICTORY_ASK_FIRST=1), card steps' slots on the sender (VICTORY_OFF_LINE=1)
+85b56b9 Water: no dark blocks on 32-lane cards; the light programs' tiles all lit
+662ed95 Submissions: prepare the next one while one is sent (VICTORY_SUBMIT_SPLIT=1, off by default)
+9e9ea82 FSR 3 frame generation: generation rectangle for letterbox bars (VICTORY_FG_RECT, VICTORY_FG_BARS_CLEAR); launcher sets both
+3d60513 Launcher: Water choice, frame generation set up as measured (FSR 3 and Lossless Scaling with DLSS Balanced)
+7e58745 AMD FSR 3 frame generation (VICTORY_FSR_FRAMEGEN=1), and a launcher choice for it
+bb6aca8 Launcher: Frame Generation "Lossless Scaling (start it yourself)"
+b90bb90 Texture pool: tightest hole first, resting pieces not room, PC textures back at the room line (foxhound PR #54)
+1660515 Descriptor heap: 393,216 dynamic slots on a capped host; slot refusals counted
+c040952 Frame generation: frames shown at once (DXGI tearing), the two-plane composer made aside
+aba2e9c Launcher Recommended settings: 60 fps with 30 GB RAM and 12 threads, Frame Generation left off
+97f379e Textures the card has no room for go into free space of card blocks before the PC's memory
+cdacce2 Aliasing barrier only for textures cut from a block, not allocations of their own
+d871a99 Experiments: texture block size and packing, WC_BAR minimum, upload-heap probe
+6c67166 FoxHound v0.8.1: smoother frames, launcher at high display scaling, community fixes
+4349ab5 FoxHound v0.8: smoother cutscenes, phone-call and TV sound, Recommended settings, fewer crashes near full VRAM
+7c53527 foxhound 0.2.0-pre.5: 8 GB cards, DLSS and Frame Generation on Series S, profiles
+3d52ac8 foxhound 0.2.0-pre.4: card choice, long-session slowdown, memory
+b364baa foxhound 0.2.0-pre.3
+
+==================== foxhound - Tags ====================
+v0.2.0-pre.3
+v0.2.0-pre.4
+v0.2.0-pre.5
+v0.8
+v0.8.1
+v0.8.2
+
+==================== foxhound - Commit 7281175102a5c5347380e3fb550962dfe6b73986 ====================
+commit 7281175102a5c5347380e3fb550962dfe6b73986
+Author: readmet3xt-lab <238408149+readmet3xt-lab@users.noreply.github.com>
+Date:   Mon Nov 30 13:32:16 2026 +0530
+
+    Launcher: Recommended settings by card memory (v0.8.2 tiers) for NVIDIA and AMD
+    
+    Under 10 GB: Series S profile, DLSS Performance. 10 to 19 GB: 1440p (4K
+    monitor and 16 GB: 4K), DLSS Balanced (4K: Performance). 20 GB and more:
+    DLSS Quality (4K: Balanced). AMD cards: the same profile and output by memory,
+    the game's own FidelityFX upscaling, FSR 3 frame generation named as a hand
+    choice. Water's lighting back on for everyone (fixed in v0.8.2). Frame rate
+    stays a steady 30.
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+ launcher/Launcher.cs | 18 +++++++++++++-----
+ 1 file changed, 13 insertions(+), 5 deletions(-)
+
+==================== foxhound - Commit 87e8837e9cbfe3f8cc543eddf4863094628190f4 ====================
+commit 87e8837e9cbfe3f8cc543eddf4863094628190f4
+Merge: f004f77 dd8c48a
+Author: readmet3xt-lab <238408149+readmet3xt-lab@users.noreply.github.com>
+Date:   Mon Nov 30 13:18:50 2026 +0530
+
+    Merge PR #80
+    
+    Refreshes: a submission guards the view memory it refreshes in one go
+
+ crates/victory-gpu/src/host.rs   |  19 ++++++
+ crates/victory-gpu/src/shadow.rs |  23 ++++---
+ crates/victory-gpu/src/watch.rs  | 130 +++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 160 insertions(+), 12 deletions(-)
+
+==================== foxhound - Commit dd8c48abbf65cc6f55308e87e524049d18bcbd52 ====================
+commit dd8c48abbf65cc6f55308e87e524049d18bcbd52
+Author: Grein <matheus.grein1202@gmail.com>
+Date:   Mon Nov 30 03:00:06 2026 -0300
+
+    Refreshes: a submission guards the view memory it refreshes in one go
+    
+    Ported from our work on trustno1-coder/VIctory-NVIDIA (a6567e07 there). Each refresh of a copy of
+    view memory guarded its own range (`watch::guard`) in rounds of the guards' lock and one more to
+    publish, on the submitting thread and the refresh threads beside it, which mostly waited for each
+    other: some 156 guards a frame, 20 ms of guarding and 5 of publishing a frame, all threads summed
+    (RTX 4070, Ryzen 5 5600X, Series S).
+    
+    After its one asking, a submission now guards the ranges its steps refresh of guarded copies
+    (`watch::guard_ahead`, the same body as `guard` over all of them: `guard_locked`), notes their
+    written pages in the journal and publishes them; the refreshes then find them published and read
+    the journal with no lock. A block written after that is not published, and its range is guarded
+    by its own refresh as before. VICTORY_GUARD_BATCH=0: as before.
+    
+    There it took guards by refreshes from 156 to 60 a frame (20 -> 7 ms), publishing 5 -> 1 ms, and
+    the guards' lock waits on the submitting thread from 6.2 % to 2.6 % of its time; a run with
+    VICTORY_REFRESH_CHECK=1 found no stale copy. New test: the views stress test with batches before
+    half the askings (fails within a few rounds if a batch does not note what it guarded).
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+ crates/victory-gpu/src/host.rs   |  19 ++++++
+ crates/victory-gpu/src/shadow.rs |   5 ++
+ crates/victory-gpu/src/watch.rs  | 130 +++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 149 insertions(+), 5 deletions(-)
+
+==================== foxhound - Commit 7e776fd612153beb7bb9c73ac0926b7f393e9a0b ====================
+commit 7e776fd612153beb7bb9c73ac0926b7f393e9a0b
+Author: Manley.B <kibagami.gaming@gmail.com>
+Date:   Sat Nov 28 19:38:55 2026 +1100
+
+    Texture read-back: the ocean's height map in SW_64KB_R_X is tiled for each console (port of DoubleGhosty/cool_fox d9f3ea6f8)
+    
+    The title's CPU code reads the ocean's 256x256 R32_FLOAT height map,
+    which its wave passes write, and texback copies it into title memory in
+    the console's layout. That texture is in SW_64KB_R_X, a pipe and bank
+    XOR mode the tiler had no addressing for, so the copy back could not be
+    tiled and the CPU read what was in that memory before. The logs of
+    #788, #853 and #859 each have "a texture copied back could not be tiled
+    e=Unsupported"; the warning does not say for which texture.
+    
+    victory-formats: Layout::configure_render_xor addresses that one layout
+    (a 256x256 plane of 4-byte elements, one mip, a 64 KiB-aligned
+    allocation) with addrlib's GFX10_SW_64K_R_X_1xaa_RBPLUS equations for
+    the console's pipes and packers: Series S 8 and 4, Series X 32 and 8.
+    
+    victory-gpu: title_texture sets it for an R32_FLOAT texture at a
+    64 KiB-aligned address, by the console the title runs as. A texture
+    whose layout still cannot be addressed is left alone before any copy is
+    recorded, with one warning that names its size, format and swizzle.
+    
+    From DoubleGhosty/cool_fox d9f3ea6f8 ("Support the aligned water height
+    texture readback for boat missions"). The test's digests come from
+    XCL's independent GFX10 tiler.
+    
+    (cherry picked from commit a23118376d5fde4d8da3d9a31ff2198d0f1a389c)
+
+ crates/victory-formats/src/texture.rs | 122 ++++++++++++++++++++++++++++++++--
+ crates/victory-gpu/src/resource.rs    |  43 ++++++++++--
+ 2 files changed, 155 insertions(+), 10 deletions(-)
+
+==================== foxhound - Commit 78b140f9db2919e5df701de4d3d53dc0db8340c4 ====================
+commit 78b140f9db2919e5df701de4d3d53dc0db8340c4
+Author: readmet3xt-lab <238408149+readmet3xt-lab@users.noreply.github.com>
+Date:   Mon Nov 30 07:33:46 2026 +0530
+
+    Clippy -D warnings clean on Rust 1.98.1 (CI was red on every commit)
+    
+    `cargo clippy --workspace --all-targets [--all-features] -- -D warnings`
+    failed at the first crate, so CI was red for every commit, main included.
+    Mechanical fixes (is_multiple_of, sort_unstable_by, append, let-else to ?,
+    derived Default, explicit precedence, tuples for two 8-argument helpers);
+    code nothing reached removed (release_dynamic, listed_view,
+    HostHeap::{release, make_at}, watch::nothing_new, Touch::Title, an unread
+    field, a test-only fallback); `indirects` gated on the diagnostics feature.
+    The tests on CI's GPU-less runner: the host records whether its device is
+    a software one (Microsoft's render driver, no memory of its own, or no card
+    took it), and the depth-bounds test skips there.
+    
+    Kept, unlike the PR: descriptor::constant_slot and HostHeap::constant_at,
+    which the card steps' slot writer (VICTORY_OFF_LINE) calls since. Two
+    functions added with no caller yet carry allow(dead_code).
+    
+    From foxhound PR #41 by JustFilthier (commits by kramb).
+    
+    Co-Authored-By: JustFilthier <230074647+JustFilthier@users.noreply.github.com>
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+ apps/victory/src/main.rs                      |  4 +-
+ apps/victory/src/warm.rs                      |  2 +-
+ crates/victory-formats/src/texture.rs         |  2 +-
+ crates/victory-gpu/src/book.rs                | 10 ++-
+ crates/victory-gpu/src/copystat.rs            |  2 +-
+ crates/victory-gpu/src/descriptor.rs          | 20 +-----
+ crates/victory-gpu/src/descriptor/host.rs     | 88 +++++++--------------------
+ crates/victory-gpu/src/draw.rs                | 20 ++----
+ crates/victory-gpu/src/host.rs                | 50 +++++++++++----
+ crates/victory-gpu/src/host/card_steps.rs     |  2 +-
+ crates/victory-gpu/src/host/send.rs           |  2 +-
+ crates/victory-gpu/src/indirect.rs            |  4 --
+ crates/victory-gpu/src/land.rs                |  6 +-
+ crates/victory-gpu/src/land/tests.rs          |  6 +-
+ crates/victory-gpu/src/list/thin.rs           |  1 +
+ crates/victory-gpu/src/pipeline/host.rs       |  5 ++
+ crates/victory-gpu/src/pipeline/known.rs      |  8 ++-
+ crates/victory-gpu/src/port.rs                |  2 +-
+ crates/victory-gpu/src/queue.rs               |  2 +-
+ crates/victory-gpu/src/replay/play.rs         |  2 +-
+ crates/victory-gpu/src/replay/play/diverge.rs |  2 +-
+ crates/victory-gpu/src/replay/play/merge.rs   |  2 +-
+ crates/victory-gpu/src/replay/play/pixel.rs   |  6 +-
+ crates/victory-gpu/src/resource.rs            |  6 +-
+ crates/victory-gpu/src/shadow.rs              |  6 +-
+ crates/victory-gpu/src/streamline/fsr.rs      |  2 +
+ crates/victory-gpu/src/texture.rs             |  2 +-
+ crates/victory-gpu/src/titlewrite/decode.rs   |  2 +-
+ crates/victory-gpu/src/watch.rs               | 12 ++--
+ crates/victory-hle/src/modules/dstorage.rs    |  4 +-
+ crates/victory-hle/src/modules/gameinput.rs   |  5 --
+ crates/victory-hle/src/modules/xmem.rs        |  6 +-
+ crates/victory-loader/src/write_sites.rs      |  4 +-
+ 33 files changed, 126 insertions(+), 171 deletions(-)
+
+==================== foxhound - Commit 1af17abf3441d245cf5b8cb41f2731d56493263c ====================
+commit 1af17abf3441d245cf5b8cb41f2731d56493263c
+Author: readmet3xt-lab <238408149+readmet3xt-lab@users.noreply.github.com>
+Date:   Mon Nov 30 05:40:06 2026 +0530
+
+    Submissions: the write watch asked beside the first steps (VICTORY_ASK_FIRST=1), card steps' slots on the sender (VICTORY_OFF_LINE=1)
+    
+    Ports from VIctory-NVIDIA (trustno1-coder/VIctory-NVIDIA, GPL-3.0), both off
+    by default:
+    - edbf86e8 (1mosce): a submission's one asking of the write watch is begun on
+      a thread kept for it as soon as the submission has the lock, beside the
+      planning of the steps done on the card and the look at flights, and waited
+      for where it was made before; made again whole if flights were waited for
+      or settled meanwhile, else only what it does not hold is asked. Line: "the
+      submissions' asking begun beside their first steps, per frame". Fitted: the
+      asking thread is above normal priority unless VICTORY_HELPER_PRIORITY says
+      otherwise (this tree has no cores::Priority).
+    - 680586d2 (Biskwit, from Biskwit/VIctory-reloaded 821867c): with
+      VICTORY_SUBMIT_SPLIT, the descriptor slots that steps done on the card fill
+      are written by the sending thread after the submission's heaps' records;
+      host lists are closed when recycled. Fitted: the line still writes the slots
+      of synchronous submissions with this tree's batched writes.
+    - 5b091e7c (Biskwit): card_take asks card_ready, not the work's lock.
+    
+    Why: in the last run's dense windows (about 8,000 draws, 24.9 fps) the
+    submitting thread spent 35.3 ms a frame: 4.4 asking the write watch, 7.0
+    planning steps done on the card, 9.8 refreshes, 3.3 copies in the card's
+    memory. Not measured here yet.
+    
+    Tests: victory-gpu 468 passed (serial).
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+ crates/victory-gpu/src/host.rs            | 107 ++++++++++++++++++++--
+ crates/victory-gpu/src/host/card_steps.rs | 122 ++++++++++++++++++-------
+ crates/victory-gpu/src/watch.rs           | 144 ++++++++++++++++++++++++++++++
+ 3 files changed, 338 insertions(+), 35 deletions(-)
+
+==================== foxhound - Commit 662ed959b3cb145c558e87415db7b2338333ef3e ====================
+commit 662ed959b3cb145c558e87415db7b2338333ef3e
+Author: readmet3xt-lab <238408149+readmet3xt-lab@users.noreply.github.com>
+Date:   Mon Nov 30 05:40:05 2026 +0530
+
+    Submissions: prepare the next one while one is sent (VICTORY_SUBMIT_SPLIT=1, off by default)
+    
+    Port of VIctory-NVIDIA (trustno1-coder/VIctory-NVIDIA, GPL-3.0) commits
+    ebcb7ce6, e4a9e1c6, 290ce3d3, b3b35639 and 608332a3: Biskwit's
+    "perf(host): prepare a submission while one is sent" (Biskwit/VIctory-reloaded
+    d5bd9d8, GPL-3.0-or-later), with yeedgrthfgv's port and review fixes.
+    
+    - The submitting thread prepares a submission, takes what goes up to copies
+      in the card's memory (card_take) and publishes it; a thread of its own,
+      victory-send, records that list (card_record), waits for the heaps'
+      records, sends the lists and signals the fence. Submission N+1 is prepared
+      while N is sent.
+    - Only with the relay's second stage, its fetches on the copy queue
+      (VICTORY_RELAY=2, VICTORY_RELAY_COPY=1, both set by the launcher) and
+      send::own (on by default); the copy queue must really be made
+      (Host::relay_copying).
+    - Unset: nothing is published, wait_sent returns on an atomic, every
+      submission takes the old path.
+    - Log lines: "the thread that sends prepared submissions, per frame" and "the
+      sending thread's part of the preparing per frame".
+    
+    Conflicts fitted to this tree: card_has_before() for the looked ranges, no
+    upload slot in card_record, the GAPS diagnostics kept beside SEND_SPLIT,
+    no ASKED_FIRST (not in this tree).
+    
+    Their measurement (i9-12900K + RTX 4090, Series S): frame 53.1 -> 50.5 ms.
+    Not measured here yet. victory-gpu tests: 467 passed (serial).
+    
+    Co-authored-by: yeedgrthfgv <220001521+yeedgrthfgv@users.noreply.github.com>
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+ crates/victory-gpu/src/host.rs        | 552 +++++++++++++++++++++++++++++++---
+ crates/victory-gpu/src/host/stamps.rs |   3 +
+ 2 files changed, 508 insertions(+), 47 deletions(-)
+
+==================== foxhound - Commit 3d6051358f978688fbf6597a212010d1c125b4d0 ====================
+commit 3d6051358f978688fbf6597a212010d1c125b4d0
+Author: readmet3xt-lab <238408149+readmet3xt-lab@users.noreply.github.com>
+Date:   Mon Nov 30 03:30:12 2026 +0530
+
+    Launcher: Water choice, frame generation set up as measured (FSR 3 and Lossless Scaling with DLSS Balanced)
+    
+    - Water: "No dark patches (darker water, faster)" leaves out the two tiled water-light programs
+      (5dc3b25986622949, 6f225b641c5b0708) whose NVIDIA translation leaves black tiles; default keeps the light.
+    - Choosing AMD FSR 3 or Lossless Scaling takes DLSS from Quality or DLAA to Balanced: with Quality both froze the
+      development PC after minutes of busy play, with Balanced FSR 3 ran 14 minutes and Lossless Scaling 6.5 without.
+    - Lossless Scaling mode = that session's set: a window, VICTORY_HELPER_PRIORITY=0, VICTORY_TEARING=0, and the card
+      budget 2.5 GB below the card's size when the card's memory is automatic.
+    - Hints say what was measured (FSR 3: ~27 rendered, ~54 shown, artefacts in rain and at hard edges; Lossless
+      Scaling: busy scenes 15/30). VICTORY_LEAVE_OUT and VICTORY_HELPER_PRIORITY do not change shaders.
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+ launcher/Launcher.cs | 22 ++++++++++++++++++----
+ 1 file changed, 18 insertions(+), 4 deletions(-)
+
+==================== foxhound - Commit b90bb90c8a6ceb6b73b69f08a7e4ce1f109a2ec4 ====================
+commit b90bb90c8a6ceb6b73b69f08a7e4ce1f109a2ec4
+Author: readmet3xt-lab <238408149+readmet3xt-lab@users.noreply.github.com>
+Date:   Mon Nov 30 03:30:11 2026 +0530
+
+    Texture pool: tightest hole first, resting pieces not room, PC textures back at the room line (foxhound PR #54)
+    
+    GPU memory part of foxhound PR #54 by hatefulpineapple: pieces take the tightest free range (an exact fit
+    ends the look) so small holes are used and big ranges stay whole, and holes can join into a block that goes
+    back; pieces resting before reuse are not counted as room; back_to_card's gate is the room line rather than
+    a tenth of the budget below it, which steady play never reached. With 8eef640 (no room: card holes before
+    the PC's memory). The PR's controller part is not taken here.
+    
+    Co-Authored-By: hatefulpineapple <hatefulpineapple@users.noreply.github.com>
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+ crates/victory-gpu/src/pool.rs     | 88 +++++++++++++++++++++++++++++++++-----
+ crates/victory-gpu/src/resource.rs | 44 ++++++++++++++++---
+ 2 files changed, 115 insertions(+), 17 deletions(-)
+
+==================== foxhound - Commit aba2e9cebbec8709ca21f444a678e63011454677 ====================
+commit aba2e9cebbec8709ca21f444a678e63011454677
+Author: readmet3xt-lab <238408149+readmet3xt-lab@users.noreply.github.com>
+Date:   Mon Nov 30 01:25:01 2026 +0530
+
+    Launcher Recommended settings: 60 fps with 30 GB RAM and 12 threads, Frame Generation left off
+    
+    Measured on the RTX 4070 SUPER PC: the title's limit lifted (60) took gameplay from 30.0 to 38.8 fps median
+    (never under 33.5 there) and busy scenes from 30.0 to 31.7 with the picture unchanged (300 s bench runs,
+    2026-11-30). Frame Generation held the title at 14 fps (the present call blocked ~67 ms a frame), cost
+    1.4 GB of card memory and smeared the interface (launcher logs 2026-11-29): left off, with a note. The two
+    earlier stops at 60 (issue #9) were PCs short of memory for programs, hence the RAM and thread condition.
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+ launcher/Launcher.cs | 27 +++++++++++++--------------
+ 1 file changed, 13 insertions(+), 14 deletions(-)
+
+

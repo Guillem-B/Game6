@@ -1,0 +1,70 @@
+==========================================
+VICTORY - ETAPA 21B.1 ASK FIRST
+==========================================
+
+=== ULTIMA FPS ===
+2026-12-02T04:36:35.261529Z  INFO victory_gpu::host: 19.6 fps, 50.9 ms/frame (32.0 preparing: copies 11.0 ms 27.6 MB, textures 0.8 ms 10.6 MB; 0.0 on the GPU; 6.0 copying back
+
+=== TIMELINE FPS (ULTIMAS 12) ===
+2026-12-02T04:35:37.838729Z  INFO victory_gpu::host: 13.8 fps, 72.2 ms/frame (40.3 preparing: copies 18.2 ms 40.3 MB, textures 2.2 ms 38.1 MB; 0.0 on the GPU; 7.1 copying back
+2026-12-02T04:35:43.017860Z  INFO victory_gpu::host: 11.8 fps, 84.8 ms/frame (62.1 preparing: copies 34.0 ms 58.6 MB, textures 1.7 ms 28.0 MB; 0.0 on the GPU; 6.5 copying back
+2026-12-02T04:35:48.180416Z  INFO victory_gpu::host: 11.5 fps, 87.2 ms/frame (70.5 preparing: copies 54.3 ms 47.5 MB, textures 1.6 ms 23.6 MB; 0.0 on the GPU; 6.3 copying back
+2026-12-02T04:35:53.421599Z  INFO victory_gpu::host: 17.0 fps, 58.8 ms/frame (36.2 preparing: copies 18.6 ms 35.3 MB, textures 0.7 ms 12.9 MB; 0.0 on the GPU; 6.3 copying back
+2026-12-02T04:35:58.614212Z  INFO victory_gpu::host: 13.9 fps, 72.0 ms/frame (59.8 preparing: copies 35.3 ms 49.3 MB, textures 1.5 ms 22.4 MB; 0.0 on the GPU; 7.1 copying back
+2026-12-02T04:36:03.935565Z  INFO victory_gpu::host: 13.7 fps, 72.7 ms/frame (48.4 preparing: copies 27.4 ms 46.4 MB, textures 1.4 ms 19.8 MB; 0.0 on the GPU; 6.7 copying back
+2026-12-02T04:36:09.135141Z  INFO victory_gpu::host: 18.5 fps, 54.1 ms/frame (31.2 preparing: copies 14.3 ms 25.9 MB, textures 0.6 ms 12.1 MB; 0.0 on the GPU; 6.7 copying back
+2026-12-02T04:36:14.448150Z  INFO victory_gpu::host: 9.9 fps, 101.2 ms/frame (89.3 preparing: copies 65.7 ms 97.4 MB, textures 5.3 ms 109.1 MB; 0.0 on the GPU; 6.0 copying
+2026-12-02T04:36:19.741115Z  INFO victory_gpu::host: 13.9 fps, 71.9 ms/frame (43.6 preparing: copies 20.7 ms 58.7 MB, textures 2.5 ms 19.5 MB; 0.0 on the GPU; 6.4 copying back
+2026-12-02T04:36:24.948522Z  INFO victory_gpu::host: 18.0 fps, 55.7 ms/frame (36.4 preparing: copies 16.5 ms 32.1 MB, textures 0.5 ms 9.1 MB; 0.0 on the GPU; 5.9 copying back
+2026-12-02T04:36:30.104494Z  INFO victory_gpu::host: 18.4 fps, 54.5 ms/frame (30.3 preparing: copies 10.3 ms 26.1 MB, textures 0.9 ms 12.9 MB; 0.0 on the GPU; 5.7 copying back
+2026-12-02T04:36:35.261529Z  INFO victory_gpu::host: 19.6 fps, 50.9 ms/frame (32.0 preparing: copies 11.0 ms 27.6 MB, textures 0.8 ms 10.6 MB; 0.0 on the GPU; 6.0 copying back
+
+=== SHARED BREAKDOWN (ULTIMAS 10) ===
+2026-12-02T04:35:46.384226Z  INFO victory_gpu::host: shared breakdown (MB): shadow_buffers_shared=19, card_staging=875, loose_windows=5328, texture_staging_pool=544,
+2026-12-02T04:35:52.314198Z  INFO victory_gpu::host: shared breakdown (MB): shadow_buffers_shared=19, card_staging=875, loose_windows=5216, texture_staging_pool=512,
+2026-12-02T04:35:57.540544Z  INFO victory_gpu::host: shared breakdown (MB): shadow_buffers_shared=19, card_staging=875, loose_windows=5732, texture_staging_pool=512,
+2026-12-02T04:36:03.528186Z  INFO victory_gpu::host: shared breakdown (MB): shadow_buffers_shared=19, card_staging=874, loose_windows=5988, texture_staging_pool=448,
+2026-12-02T04:36:09.025912Z  INFO victory_gpu::host: shared breakdown (MB): shadow_buffers_shared=19, card_staging=874, loose_windows=5496, texture_staging_pool=416,
+2026-12-02T04:36:15.272684Z  INFO victory_gpu::host: shared breakdown (MB): shadow_buffers_shared=19, card_staging=875, loose_windows=4336, texture_staging_pool=384,
+2026-12-02T04:36:21.147191Z  INFO victory_gpu::host: shared breakdown (MB): shadow_buffers_shared=19, card_staging=875, loose_windows=4752, texture_staging_pool=288,
+2026-12-02T04:36:26.856972Z  INFO victory_gpu::host: shared breakdown (MB): shadow_buffers_shared=19, card_staging=875, loose_windows=4512, texture_staging_pool=192,
+2026-12-02T04:36:32.029524Z  INFO victory_gpu::host: shared breakdown (MB): shadow_buffers_shared=19, card_staging=875, loose_windows=4448, texture_staging_pool=192,
+2026-12-02T04:36:37.369303Z  INFO victory_gpu::host: shared breakdown (MB): shadow_buffers_shared=19, card_staging=875, loose_windows=4460, texture_staging_pool=192,
+
+=== SUBMIT PROFILE (ULTIMAS 10) ===
+2026-12-02T04:36:30.104237Z  INFO victory_gpu::host: submit profile per frame (VICTORY_SUBMIT_PROFILE=1): total 31.1 ms = ask_once 6.8, stale 0.8, front 7.9 (plan 1.7 + copy
+2026-12-02T04:36:31.144060Z  INFO victory_gpu::host: submit profile per frame (VICTORY_SUBMIT_PROFILE=1): total 31.5 ms = ask_once 7.2, stale 0.8, front 8.6 (plan 1.8 + copy
+2026-12-02T04:36:32.156551Z  INFO victory_gpu::host: submit profile per frame (VICTORY_SUBMIT_PROFILE=1): total 31.4 ms = ask_once 7.5, stale 0.9, front 8.4 (plan 2.2 + copy
+2026-12-02T04:36:33.185561Z  INFO victory_gpu::host: submit profile per frame (VICTORY_SUBMIT_PROFILE=1): total 31.6 ms = ask_once 8.6, stale 0.9, front 8.6 (plan 1.9 + copy
+2026-12-02T04:36:34.243454Z  INFO victory_gpu::host: submit profile per frame (VICTORY_SUBMIT_PROFILE=1): total 34.6 ms = ask_once 8.3, stale 0.9, front 9.0 (plan 1.9 + copy
+2026-12-02T04:36:35.261356Z  INFO victory_gpu::host: submit profile per frame (VICTORY_SUBMIT_PROFILE=1): total 32.9 ms = ask_once 7.8, stale 0.9, front 8.7 (plan 1.7 + copy
+2026-12-02T04:36:36.307611Z  INFO victory_gpu::host: submit profile per frame (VICTORY_SUBMIT_PROFILE=1): total 34.1 ms = ask_once 8.7, stale 0.8, front 8.4 (plan 1.7 + copy
+2026-12-02T04:36:37.389176Z  INFO victory_gpu::host: submit profile per frame (VICTORY_SUBMIT_PROFILE=1): total 29.2 ms = ask_once 6.7, stale 0.9, front 7.5 (plan 1.7 + copy
+2026-12-02T04:36:38.417013Z  INFO victory_gpu::host: submit profile per frame (VICTORY_SUBMIT_PROFILE=1): total 30.1 ms = ask_once 6.9, stale 0.8, front 7.5 (plan 1.7 + copy
+2026-12-02T04:36:39.416004Z  INFO victory_gpu::host: submit profile per frame (VICTORY_SUBMIT_PROFILE=1): total 28.4 ms = ask_once 5.1, stale 0.8, front 7.2 (plan 1.7 + copy
+
+=== FRONT COPY PROFILE (ULTIMAS 10) ===
+2026-12-02T04:36:30.104252Z  INFO victory_gpu::host: front copy profile per frame (VICTORY_SUBMIT_PROFILE=1): front_copy 6.0 ms wall | watch_locks 2.38 ms (journal 0.41,
+2026-12-02T04:36:31.144068Z  INFO victory_gpu::host: front copy profile per frame (VICTORY_SUBMIT_PROFILE=1): front_copy 6.4 ms wall | watch_locks 11.84 ms (journal 0.17,
+2026-12-02T04:36:32.156567Z  INFO victory_gpu::host: front copy profile per frame (VICTORY_SUBMIT_PROFILE=1): front_copy 5.8 ms wall | watch_locks 9.21 ms (journal 0.48,
+2026-12-02T04:36:33.185568Z  INFO victory_gpu::host: front copy profile per frame (VICTORY_SUBMIT_PROFILE=1): front_copy 6.3 ms wall | watch_locks 4.18 ms (journal 0.31,
+2026-12-02T04:36:34.243463Z  INFO victory_gpu::host: front copy profile per frame (VICTORY_SUBMIT_PROFILE=1): front_copy 6.8 ms wall | watch_locks 4.85 ms (journal 0.09,
+2026-12-02T04:36:35.261363Z  INFO victory_gpu::host: front copy profile per frame (VICTORY_SUBMIT_PROFILE=1): front_copy 6.7 ms wall | watch_locks 2.36 ms (journal 0.14,
+2026-12-02T04:36:36.307623Z  INFO victory_gpu::host: front copy profile per frame (VICTORY_SUBMIT_PROFILE=1): front_copy 6.3 ms wall | watch_locks 2.58 ms (journal 0.30,
+2026-12-02T04:36:37.389186Z  INFO victory_gpu::host: front copy profile per frame (VICTORY_SUBMIT_PROFILE=1): front_copy 5.5 ms wall | watch_locks 4.43 ms (journal 0.12,
+2026-12-02T04:36:38.417033Z  INFO victory_gpu::host: front copy profile per frame (VICTORY_SUBMIT_PROFILE=1): front_copy 5.5 ms wall | watch_locks 3.38 ms (journal 0.04,
+2026-12-02T04:36:39.416019Z  INFO victory_gpu::host: front copy profile per frame (VICTORY_SUBMIT_PROFILE=1): front_copy 5.2 ms wall | watch_locks 1.08 ms (journal 0.23,
+
+=== CARD CLOCK / SPREAD (ULTIMAS 10) ===
+2026-12-02T04:36:35.261341Z  INFO victory_gpu::host: the card's clock per frame: nothing of ours queued 15.4 ms (the card about 70% busy by this count), 8.4 ms of that while
+2026-12-02T04:36:35.261378Z  INFO victory_gpu::spread: real frame times since the last line (the title's presents): 20 frames, median 45.8 ms, p90 63.9, p99 102.7, worst
+2026-12-02T04:36:36.307590Z  INFO victory_gpu::host: the card's clock per frame: nothing of ours queued 16.5 ms (the card about 68% busy by this count), 9.0 ms of that while
+2026-12-02T04:36:36.307644Z  INFO victory_gpu::spread: real frame times since the last line (the title's presents): 20 frames, median 47.9 ms, p90 69.1, p99 88.8, worst 88.8;
+2026-12-02T04:36:37.389163Z  INFO victory_gpu::host: the card's clock per frame: nothing of ours queued 24.3 ms (the card about 59% busy by this count), 7.8 ms of that while
+2026-12-02T04:36:37.389202Z  INFO victory_gpu::spread: real frame times since the last line (the title's presents): 18 frames, median 53.5 ms, p90 90.7, p99 96.8, worst 96.8;
+2026-12-02T04:36:38.416991Z  INFO victory_gpu::host: the card's clock per frame: nothing of ours queued 18.1 ms (the card about 66% busy by this count), 8.1 ms of that while
+2026-12-02T04:36:38.417057Z  INFO victory_gpu::spread: real frame times since the last line (the title's presents): 19 frames, median 47.2 ms, p90 65.4, p99 85.3, worst 85.3;
+2026-12-02T04:36:39.415981Z  INFO victory_gpu::host: the card's clock per frame: nothing of ours queued 23.2 ms (the card about 61% busy by this count), 7.2 ms of that while
+2026-12-02T04:36:39.416041Z  INFO victory_gpu::spread: real frame times since the last line (the title's presents): 17 frames, median 58.5 ms, p90 90.4, p99 102.8, worst
+
+=== CSV (CABECALHO + ULTIMAS 20 LINHAS) ===
