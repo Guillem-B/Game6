@@ -24,6 +24,9 @@
 /extracted/
 /cache/
 /out/
+/run-*.log
+/summary-*.txt
+/metrics-*.csv
 
 # Executables, libraries, symbols
 *.exe
@@ -77,3 +80,4 @@
 *.log
 Thumbs.db
 .DS_Store
+
