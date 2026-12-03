@@ -2843,6 +2843,7 @@ impl State {
         let mut served = true;
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+                crate::diag_22_7::note_tex_skip(crate::diag_22_7::TexSkip::BudgetLimit);
                 served = false;
                 break;
             }
@@ -2916,6 +2917,7 @@ impl State {
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                    crate::diag_22_7::note_tex_skip(crate::diag_22_7::TexSkip::UnmappedPage);
                     // Streamed out: what the slot showed is let go.
                     host.texture_slot_gone(index);
                     host.texture_slot_later(index, write, frame, most);
@@ -2963,6 +2965,7 @@ impl State {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
+                    crate::diag_22_7::note_tex_skip(crate::diag_22_7::TexSkip::VramCapBlocked);
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -2989,6 +2992,7 @@ impl State {
             // (`VICTORY_RESIDENCY=1`: no new host texture or staging while
             // commit is short; after the unmapped slots above were let go.)
             if !crate::residency::admit_texture_pass(required) {
+                crate::diag_22_7::note_tex_skip(crate::diag_22_7::TexSkip::VramCapBlocked);
                 served = false;
                 break;
             }
@@ -3260,6 +3264,7 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::diag_22_7::note_missing_pipeline(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -3869,6 +3874,7 @@ impl State {
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::diag_22_7::note_missing_pipeline(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -4438,6 +4444,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::diag_22_7::note_missing_pipeline(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -4543,6 +4550,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::diag_22_7::note_missing_pipeline(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -4680,10 +4688,16 @@ impl State {
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::SkippedPipeline, || {
+                crate::pipeline::diag_key(self.pipeline as This)
+            });
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::BuilderOff, || {
+                crate::pipeline::diag_key(self.pipeline as This)
+            });
             return false;
         }
         const DRAW: u32 = 0;
@@ -4695,6 +4709,10 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            crate::diag_22_7::note_missing_pipeline(self.pipeline as This);
+            crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::MissingPipeline, || {
+                crate::pipeline::diag_key(self.pipeline as This)
+            });
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -4723,6 +4741,12 @@ impl State {
             _ => false,
         };
         if !matches_kind {
+            let reason = if matches!(kind, DRAW | INDEXED | DISPATCH | MESH) {
+                crate::diag_22_7::IndirectDrop::PipelineMismatch
+            } else {
+                crate::diag_22_7::IndirectDrop::UnsupportedKind
+            };
+            crate::diag_22_7::note_indirect_drop(reason, || crate::pipeline::diag_key(self.pipeline as This));
             why(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
@@ -4744,6 +4768,9 @@ impl State {
             cached.clone()
         } else {
             let Some(found) = crate::shadow::find_any(arguments, len) else {
+                crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::UnmappedArgs, || {
+                    crate::pipeline::diag_key(self.pipeline as This)
+                });
                 why("arguments outside title buffers");
                 return false;
             };
@@ -4774,6 +4801,9 @@ impl State {
                             Some((s, at))
                         }
                         None => {
+                            crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::UnmappedCount, || {
+                                crate::pipeline::diag_key(self.pipeline as This)
+                            });
                             why("count outside title buffers");
                             return false;
                         }
@@ -4786,10 +4816,16 @@ impl State {
             .then(|| host_signature(kind, stride))
             .flatten()
         else {
+            crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::NoHostSignature, || {
+                crate::pipeline::diag_key(self.pipeline as This)
+            });
             why("no host signature");
             return false;
         };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
+            crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::MeshSkipped, || {
+                crate::pipeline::diag_key(self.pipeline as This)
+            });
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
@@ -4881,6 +4917,9 @@ impl State {
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
+                    crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::NotBounded, || {
+                        crate::pipeline::diag_key(self.pipeline as This)
+                    });
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
@@ -4912,6 +4951,9 @@ impl State {
             INDIRECT_PROF[2].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         if !ran {
+            crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::PrepareFailed, || {
+                crate::pipeline::diag_key(self.pipeline as This)
+            });
             why("prepare failed");
             return false;
         }

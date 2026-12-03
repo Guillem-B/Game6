@@ -142,8 +142,10 @@ Write-Host "Summary: $summaryFile"
 if ($csvFile) { Write-Host "Metrics: $csvFile" }
 
 Push-Location $repoRoot   # victory.toml is looked for here
+$exitCode = $null
 try {
     & $victory run $Exe --execute 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $logFile
+    $exitCode = $LASTEXITCODE
 } finally {
     Pop-Location
     if (Test-Path $logFile) {
@@ -155,6 +157,7 @@ try {
         $summary.Add("=== RUN SUMMARY ($runId) ===")
         $summary.Add("Start:    $($startTime.ToString('yyyy-MM-dd HH:mm:ss'))")
         $summary.Add("End:      $($endTime.ToString('yyyy-MM-dd HH:mm:ss')) (${duration}s)")
+        $summary.Add("ExitCode: $(if ($null -ne $exitCode) { $exitCode } else { 'unknown' })")
         $summary.Add("Build:    $Build | Fsr4K: $(if ($Fsr4K) { $Fsr4K } else { 'off' }) | Tuned: $Tuned | RT: $RayTracing | Safe: $Safe")
         $summary.Add("Exe:      $Exe")
         $summary.Add("LogFile:  $logFile")
@@ -173,6 +176,10 @@ try {
             @{ Title = 'BIND PROFILE & THIN';     Pattern = 'bind profile per frame|list calls translated by threads of ours';        Tail = 12 }
             @{ Title = 'RT STAMPS';               Pattern = 'rt stamps per frame';                                                    Tail = 10 }
             @{ Title = 'MEMORY / VRAM / SHARED';  Pattern = 'title memory by address:|shared breakdown|vram_used_mb|pool_free_mb';    Tail = 10 }
+            @{ Title = 'DIAG 22.7';               Pattern = 'diag_22_7:';                                                             Tail = 10 }
+            @{ Title = 'BINK';                    Pattern = 'SKIP_BINK|\.bk2|\.bik';                                                  Tail = 15 }
+            @{ Title = 'HOST SUMMARY & DROPS';    Pattern = 'textures picked by index|dropped .* indirect';                           Tail = 6 }
+            @{ Title = 'HERO LEAD & ERRORS';      Pattern = 'HERO LEAD| ERROR |FATAL|0x887A|0x8007';                                  Tail = 10 }
         )
 
         foreach ($sec in $sections) {

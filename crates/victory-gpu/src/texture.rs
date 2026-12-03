@@ -636,6 +636,7 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
             .map(|(at, d)| (*at, *d))
     };
     if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
+        crate::diag_22_7::note_hero_lead();
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
             tracing::warn!(
@@ -787,14 +788,17 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
     if host_written {
+        crate::diag_22_7::note_tex_skip(crate::diag_22_7::TexSkip::AlreadyHostWritten);
         return;
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
     if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
+        crate::diag_22_7::note_tex_skip(crate::diag_22_7::TexSkip::InFlight);
         return;
     }
     if !list.first_use(resource as usize) && staged_from(resource) <= first {
+        crate::diag_22_7::note_tex_skip(crate::diag_22_7::TexSkip::InFlight);
         return;
     }
     let Some(copy) = crate::resource::host_copy(resource) else {
@@ -833,6 +837,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
                 staging.dirty.store(true, Relaxed);
                 crate::tiles::STATS[10].fetch_add(1, Relaxed);
             } else {
+                crate::diag_22_7::note_tex_skip(crate::diag_22_7::TexSkip::VramCapBlocked);
                 staging.waiting.store(crate::host::moment().max(1), Relaxed);
             }
         }
@@ -1350,15 +1355,18 @@ impl Staging {
             if unwritten && !hot {
                 if texture_hash_backoff() {
                     if last.hash_backoff_skip(frame) {
+                        crate::diag_22_7::note_tex_skip(crate::diag_22_7::TexSkip::HashBackoff);
                         return 0;
                     }
                 } else if !turn {
+                    crate::diag_22_7::note_tex_skip(crate::diag_22_7::TexSkip::HashBackoff);
                     return 0;
                 }
             }
             blind = unwritten;
         }
         if !alone && !skip_backoff && texture_hash_backoff() && last.hash_backoff_skip(crate::frame::current()) {
+            crate::diag_22_7::note_tex_skip(crate::diag_22_7::TexSkip::HashBackoff);
             return 0;
         }
         // A change the guard did not see: hashed at every check for a while.
@@ -1396,6 +1404,7 @@ impl Staging {
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
             if last.partial.is_some_and(|at| frame < at + 30) {
+                crate::diag_22_7::note_tex_skip(crate::diag_22_7::TexSkip::UnmappedPage);
                 return 0;
             }
             last.partial = Some(frame);

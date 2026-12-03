@@ -473,6 +473,25 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Read-only pipeline key for DIAG 22.7.
+#[cfg(windows)]
+pub(crate) fn diag_key(this: This) -> String {
+    if this.is_null() {
+        return "null".to_owned();
+    }
+    pipeline(this).host.key().to_owned()
+}
+
+/// Returns the pipeline key if it is in the compiler-crash blacklist (`warm-bad.txt`).
+#[cfg(windows)]
+pub(crate) fn diag_blacklisted_key(this: This) -> Option<String> {
+    if this.is_null() {
+        return None;
+    }
+    let key = pipeline(this).host.key();
+    make::is_bad_key(key).then(|| key.to_owned())
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

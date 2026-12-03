@@ -36,6 +36,7 @@ mod faultbook;
 mod cores;
 pub mod descriptor;
 pub mod device;
+mod diag_22_7;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;

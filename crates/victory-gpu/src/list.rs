@@ -2073,6 +2073,16 @@ extern "system" fn execute_indirect(
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
+        if crate::diag_22_7::enabled() {
+            let reason = if args.len() != 1 {
+                crate::diag_22_7::IndirectDrop::UnsupportedSig
+            } else if address.is_none() {
+                crate::diag_22_7::IndirectDrop::MissingArgs
+            } else {
+                crate::diag_22_7::IndirectDrop::MissingCount
+            };
+            crate::diag_22_7::note_indirect_drop(reason, || format!("sig={:#x}", signature as usize));
+        }
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
