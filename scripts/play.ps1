@@ -6,16 +6,18 @@
 # -Tuned        validated Etapas 1-11 settings (RDNA 4 memory trims, ports, ambient specular, panel, skip intro)
 # -SkipIntro    presses Enter every 2 s from 8 s to 40 s (VICTORY_KEYS) to skip the intro
 # -Build        target\diag (the default, the build all measurements are of) or target\release
+# -Tag          optional label appended to run-*.log, summary-*.txt and metrics-*.csv filenames
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
-    [Parameter(Mandatory)][string]$Exe,
+    [string]$Exe = "C:\Games\Xbox.Game6\game_scarlett_master.exe",
     [switch]$Safe,
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [switch]$Tuned,
     [switch]$SkipIntro,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    [string]$Tag = '',
     [hashtable]$More = @{}
 )
 $settings = @{
@@ -86,9 +88,41 @@ if ($RayTracing) {
 if ($SkipIntro) { $settings.VICTORY_KEYS = $skipIntroKeys }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
-$victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$victory = Join-Path $repoRoot "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
+
+$startTime = Get-Date
+$stamp = $startTime.ToString('yyyyMMdd-HHmmss')
+$nameParts = @($Build)
+if ($Fsr4K)      { $nameParts += "fsr$($Fsr4K.ToLowerInvariant())" }
+if ($Tuned)      { $nameParts += 'tuned' }
+if ($RayTracing) { $nameParts += 'rt' }
+if ($Safe)       { $nameParts += 'safe' }
+if ($Tag)        { $nameParts += ($Tag -replace '[^a-zA-Z0-9._-]', '_') }
+$runId = "$stamp-$($nameParts -join '-')"
+
+$logFile     = Join-Path $repoRoot "run-$runId.log"
+$summaryFile = Join-Path $repoRoot "summary-$runId.txt"
+$csvFile     = Join-Path $repoRoot "metrics-$runId.csv"
+
+# VICTORY_METRICS_CSV expects a file path, never '1'. Default to metrics-<runId>.csv in repo root.
+if ($settings.ContainsKey('VICTORY_METRICS_CSV')) {
+    $csvOpt = "$($settings.VICTORY_METRICS_CSV)".Trim().ToLowerInvariant()
+    if ($csvOpt -in @('0', 'false', 'off', 'none')) {
+        $settings.Remove('VICTORY_METRICS_CSV')
+        if (Test-Path Env:VICTORY_METRICS_CSV) { Remove-Item Env:VICTORY_METRICS_CSV }
+        $csvFile = $null
+    } elseif ($csvOpt -in @('', '1', 'true', 'on')) {
+        $settings.VICTORY_METRICS_CSV = $csvFile
+    } else {
+        $csvFile = $settings.VICTORY_METRICS_CSV
+    }
+} else {
+    $settings.VICTORY_METRICS_CSV = $csvFile
+}
+
 # (Other settings left over in this window go; where your files are stays.)
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_METRICS_CSV'
 $inherited = @(Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths })
@@ -100,6 +134,88 @@ $discarded = $inherited | Where-Object {
 if ($discarded) {
     Write-Host "Discarded inherited values for $($discarded.Name -join ', '). Use -More to pass them explicitly."
 }
+
 $Exe = (Resolve-Path $Exe).Path
-Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --execute } finally { Pop-Location }
+Write-Host "Log:     $logFile"
+Write-Host "Summary: $summaryFile"
+if ($csvFile) { Write-Host "Metrics: $csvFile" }
+
+Push-Location $repoRoot   # victory.toml is looked for here
+try {
+    & $victory run $Exe --execute 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $logFile
+} finally {
+    Pop-Location
+    if (Test-Path $logFile) {
+        $endTime = Get-Date
+        $duration = [math]::Round(($endTime - $startTime).TotalSeconds, 1)
+        $ansiRegex = '\x1b\[[0-9;]*m'
+
+        $summary = [System.Collections.Generic.List[string]]::new()
+        $summary.Add("=== RUN SUMMARY ($runId) ===")
+        $summary.Add("Start:    $($startTime.ToString('yyyy-MM-dd HH:mm:ss'))")
+        $summary.Add("End:      $($endTime.ToString('yyyy-MM-dd HH:mm:ss')) (${duration}s)")
+        $summary.Add("Build:    $Build | Fsr4K: $(if ($Fsr4K) { $Fsr4K } else { 'off' }) | Tuned: $Tuned | RT: $RayTracing | Safe: $Safe")
+        $summary.Add("Exe:      $Exe")
+        $summary.Add("LogFile:  $logFile")
+        if ($csvFile) { $summary.Add("CsvFile:  $csvFile") }
+        $summary.Add("")
+        $summary.Add("=== ACTIVE VICTORY_* SETTINGS ===")
+        foreach ($k in ($settings.Keys | Sort-Object)) {
+            $summary.Add("  $k=$($settings[$k])")
+        }
+
+        $sections = @(
+            @{ Title = 'SPREAD / FPS';            Pattern = 'real frame times since the last line';                                   Tail = 10 }
+            @{ Title = 'GPU BUSY';                Pattern = "the card's clock per frame";                                             Tail = 10 }
+            @{ Title = 'SUBMIT PROFILE';          Pattern = 'submit profile per frame';                                               Tail = 10 }
+            @{ Title = 'FRONT COPY PROFILE';      Pattern = 'front copy profile per frame';                                           Tail = 10 }
+            @{ Title = 'BIND PROFILE & THIN';     Pattern = 'bind profile per frame|list calls translated by threads of ours';        Tail = 12 }
+            @{ Title = 'RT STAMPS';               Pattern = 'rt stamps per frame';                                                    Tail = 10 }
+            @{ Title = 'MEMORY / VRAM / SHARED';  Pattern = 'title memory by address:|shared breakdown|vram_used_mb|pool_free_mb';    Tail = 10 }
+        )
+
+        foreach ($sec in $sections) {
+            $matches = @(Select-String -Path $logFile -Pattern $sec.Pattern)
+            $summary.Add("")
+            $summary.Add("=== $($sec.Title) (matches: $($matches.Count)) ===")
+            if ($matches.Count -gt 0) {
+                foreach ($m in ($matches | Select-Object -Last $sec.Tail)) {
+                    $summary.Add(($m.Line -replace $ansiRegex, ''))
+                }
+            } else {
+                $summary.Add("(nenhuma linha encontrada)")
+            }
+        }
+
+        $alertPatterns = @(
+            @{ Label = 'LOST WRITE';      Pattern = 'LOST WRITE' }
+            @{ Label = 'being made (>0)'; Pattern = '[1-9]\d*\s+being made' }
+            @{ Label = 'uav_null (>0)';   Pattern = 'uav_null\s*[:=]\s*[1-9]|buffer views left null[^:]*:\s*[1-9]' }
+            @{ Label = 'panic/TDR';       Pattern = 'panicked|DEVICE_REMOVED|DEVICE_HUNG|DRED' }
+        )
+        $summary.Add("")
+        $summary.Add("=== ALERTS ===")
+        foreach ($a in $alertPatterns) {
+            $hits = @(Select-String -Path $logFile -Pattern $a.Pattern)
+            $summary.Add("  $($a.Label): $($hits.Count)")
+            if ($hits.Count -gt 0) {
+                foreach ($h in ($hits | Select-Object -Last 5)) {
+                    $summary.Add("    $($h.Line -replace $ansiRegex, '')")
+                }
+            }
+        }
+
+        if ($csvFile -and (Test-Path $csvFile)) {
+            $summary.Add("")
+            $summary.Add("=== METRICS CSV (HEADER + LAST 5 ROWS) ===")
+            $csvHeader = Get-Content -Path $csvFile -TotalCount 1
+            if ($csvHeader) { $summary.Add($csvHeader) }
+            foreach ($row in (Get-Content -Path $csvFile -Tail 5)) {
+                if ($row -ne $csvHeader) { $summary.Add($row) }
+            }
+        }
+
+        Set-Content -Path $summaryFile -Value $summary -Encoding UTF8
+        Write-Host "`nSummary saved to: $summaryFile"
+    }
+}

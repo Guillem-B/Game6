@@ -395,11 +395,31 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 }
 
 /// What one title list has set, and what its host list was last given.
+/// Cached `memory::ready` result for consecutive identical binds on the same
+/// `State` / `HostList` epoch (`VICTORY_MEMORY_READY_FAST`).
+#[derive(Default)]
+struct MemoryReadyCache {
+    valid: bool,
+    frame: u64,
+    copies_len: u32,
+    gone_epoch: u64,
+    list_ptr: usize,
+    list_epoch: u64,
+    heap: usize,
+    builds: bool,
+    back: bool,
+    ready: Option<crate::memory::Ready>,
+    addresses: Vec<u64>,
+    written: Vec<u64>,
+    constants: Vec<u32>,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
+    memory_ready_cache: MemoryReadyCache,
     graphics: Vec<Root>,
     compute: Vec<Root>,
     vertex: [VertexView; 32],
@@ -1650,7 +1670,7 @@ impl State {
     /// the views whose addresses it takes (`t`: the ray-tracing structures
     /// it walks).
     fn memory_ready(
-        &self,
+        &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
         compute: bool,
@@ -1660,10 +1680,10 @@ impl State {
             static MEMORY_READY_SCRATCH: std::cell::Cell<(Vec<u64>, Vec<u32>, Vec<u64>)> =
                 const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new())) };
         }
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => crate::descriptor::heap(h as This).host(),
-        }?;
+        let heap_handle = self.heaps[0];
+        if heap_handle == 0 {
+            return None;
+        }
         let (mut addresses, mut constants, mut written) = MEMORY_READY_SCRATCH.take();
         addresses.clear();
         constants.clear();
@@ -1692,7 +1712,58 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
+        let (builds, back) = match use_ {
+            crate::memory::Use::Reads => (false, false),
+            crate::memory::Use::Builds { back } => (true, back),
+        };
+        let list_ptr = std::ptr::from_ref(list) as usize;
+        let list_epoch = list.epoch();
+        if let Some((frame, copies_len, gone_epoch, spare_ok)) = crate::memory::fast_snapshot(builds)
+            && self.memory_ready_cache.valid
+            && self.memory_ready_cache.frame == frame
+            && self.memory_ready_cache.copies_len == copies_len
+            && self.memory_ready_cache.gone_epoch == gone_epoch
+            && self.memory_ready_cache.list_ptr == list_ptr
+            && self.memory_ready_cache.list_epoch == list_epoch
+            && self.memory_ready_cache.heap == heap_handle
+            && self.memory_ready_cache.builds == builds
+            && self.memory_ready_cache.back == back
+            && (!builds || (spare_ok && !crate::memory::sizes_wait_enabled()))
+            && self.memory_ready_cache.addresses == addresses
+            && self.memory_ready_cache.written == written
+            && self.memory_ready_cache.constants == constants
+        {
+            crate::memory::record_fast_use(builds);
+            let out = self.memory_ready_cache.ready;
+            MEMORY_READY_SCRATCH.set((addresses, constants, written));
+            return out;
+        }
+        let Some(heap) = crate::descriptor::heap(heap_handle as This).host() else {
+            MEMORY_READY_SCRATCH.set((addresses, constants, written));
+            return None;
+        };
         let out = crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads);
+        if out.is_some()
+            && let Some((frame, copies_len, gone_epoch, _)) = crate::memory::fast_snapshot(builds)
+        {
+            let c = &mut self.memory_ready_cache;
+            c.valid = true;
+            c.frame = frame;
+            c.copies_len = copies_len;
+            c.gone_epoch = gone_epoch;
+            c.list_ptr = list_ptr;
+            c.list_epoch = list.epoch();
+            c.heap = heap_handle;
+            c.builds = builds;
+            c.back = back;
+            c.ready = out;
+            c.addresses.clear();
+            c.addresses.extend_from_slice(&addresses);
+            c.written.clear();
+            c.written.extend_from_slice(&written);
+            c.constants.clear();
+            c.constants.extend_from_slice(&constants);
+        }
         MEMORY_READY_SCRATCH.set((addresses, constants, written));
         out
     }

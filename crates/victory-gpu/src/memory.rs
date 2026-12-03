@@ -67,7 +67,8 @@
 //! [`SWEEP`] frames.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -246,6 +247,23 @@ fn cold_skip_enabled() -> bool {
     *ON.get_or_init(|| cold_skip_enabled_from(std::env::var_os("VICTORY_BVH_COLD_SKIP").as_deref()))
 }
 
+fn memory_ready_fast_enabled_from(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
+/// Whether `memory::ready` uses the lock-free / shared-read fast path and
+/// per-`State` cache (`VICTORY_MEMORY_READY_FAST=0` opts out).
+pub(crate) fn memory_ready_fast_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        memory_ready_fast_enabled_from(std::env::var_os("VICTORY_MEMORY_READY_FAST").as_deref())
+    })
+}
+
+pub(crate) fn sizes_wait_enabled() -> bool {
+    sizes_wait()
+}
+
 fn is_cold_candidate(frame: u64, born: u64, theirs: bool, taken: u64) -> bool {
     theirs && taken != 0 && frame.saturating_sub(born) > YOUNG
 }
@@ -354,13 +372,126 @@ struct Stats {
     micros: u64,
 }
 
-// SAFETY: the mappings are of memory the struct owns; all access is under
-// the mutex.
+// SAFETY: the mappings are of memory the struct owns; all mutation is under
+// the write lock, and shared-read access only reads `directory.0` (while no
+// writer can mutate it) and clones/keeps `faults.0` (`ID3D12Resource`, COM
+// thread-safe).
 unsafe impl Send for Memory {}
+unsafe impl Sync for Memory {}
 
-static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+static MEMORY: RwLock<Option<Memory>> = RwLock::new(None);
+
+/// Lock-free fast-path state published under `MEMORY`'s write lock.
+static FAST_DIR_GPU: AtomicU64 = AtomicU64::new(0);
+static FAST_FAULTS_GPU: AtomicU64 = AtomicU64::new(0);
+static FAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static FAST_COPIES_LEN: AtomicU32 = AtomicU32::new(0);
+static FAST_SPARE_OK: AtomicBool = AtomicBool::new(false);
+static FAST_GONE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static FAST_USES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+const HEAP_CACHE_SLOTS: usize = 16;
+
+struct HeapCacheSlot {
+    key: AtomicUsize,
+    /// Packed `(base as u64) << 32 | (made as u64)`.
+    val: AtomicU64,
+}
+
+impl HeapCacheSlot {
+    const fn empty() -> Self {
+        Self {
+            key: AtomicUsize::new(0),
+            val: AtomicU64::new(0),
+        }
+    }
+}
+
+static HEAP_CACHE: [HeapCacheSlot; HEAP_CACHE_SLOTS] =
+    [const { HeapCacheSlot::empty() }; HEAP_CACHE_SLOTS];
+
+fn heap_cache_put_in(slots: &[HeapCacheSlot], key: usize, base: u32, made: u32) {
+    if key == 0 {
+        return;
+    }
+    let packed = (u64::from(base) << 32) | u64::from(made);
+    for slot in slots {
+        let k = slot.key.load(Ordering::Relaxed);
+        if k == key {
+            slot.val.store(packed, Ordering::Release);
+            return;
+        }
+        if k == 0 {
+            slot.val.store(packed, Ordering::Relaxed);
+            slot.key.store(key, Ordering::Release);
+            return;
+        }
+    }
+}
+
+fn heap_cache_get_in(slots: &[HeapCacheSlot], key: usize) -> Option<(u32, u32)> {
+    if key == 0 {
+        return None;
+    }
+    for slot in slots {
+        let k = slot.key.load(Ordering::Acquire);
+        if k == key {
+            let v = slot.val.load(Ordering::Acquire);
+            return Some(((v >> 32) as u32, v as u32));
+        }
+        if k == 0 {
+            return None;
+        }
+    }
+    None
+}
+
+fn heap_cache_put(key: usize, base: u32, made: u32) {
+    heap_cache_put_in(&HEAP_CACHE, key, base, made);
+}
+
+fn heap_cache_get(key: usize) -> Option<(u32, u32)> {
+    heap_cache_get_in(&HEAP_CACHE, key)
+}
+
+#[inline]
+fn diagnostics_active(builds: bool) -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        if (builds && trace::on()) || dump::folder().is_some() {
+            return true;
+        }
+    }
+    let _ = builds;
+    false
+}
+
+/// Snapshot of fast-path invariants for per-`State` caching in `draw.rs`:
+/// `(frame, copies_len, gone_epoch, spare_ok)`.
+pub(crate) fn fast_snapshot(builds: bool) -> Option<(u64, u32, u64, bool)> {
+    if !memory_ready_fast_enabled() || diagnostics_active(builds) {
+        return None;
+    }
+    if FAST_DIR_GPU.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let frame = crate::frame::current();
+    if FAST_FRAME.load(Ordering::Acquire) != frame {
+        return None;
+    }
+    let copies_len = FAST_COPIES_LEN.load(Ordering::Acquire);
+    let gone_epoch = FAST_GONE_EPOCH.load(Ordering::Acquire);
+    let spare_ok = FAST_SPARE_OK.load(Ordering::Acquire);
+    Some((frame, copies_len, gone_epoch, spare_ok))
+}
+
+/// Records a fast-path hit in `memory::ready` statistics.
+pub(crate) fn record_fast_use(builds: bool) {
+    FAST_USES[usize::from(builds)].fetch_add(1, Ordering::Relaxed);
+}
 
 /// What a draw binds.
+#[derive(Clone, Copy)]
 pub(crate) struct Ready {
     pub(crate) directory: u64,
     pub(crate) faults: u64,
@@ -473,6 +604,7 @@ impl Memory {
         }
         self.copies.push(CopySlot::Shadow(shadow));
         let n = self.copies.len() - 1;
+        FAST_COPIES_LEN.store(self.copies.len() as u32, Ordering::Release);
         self.numbers.insert(key, n);
         Some(n)
     }
@@ -485,6 +617,7 @@ impl Memory {
             return None;
         }
         self.copies.push(CopySlot::Reserved { buffer, len });
+        FAST_COPIES_LEN.store(self.copies.len() as u32, Ordering::Release);
         Some(self.copies.len() - 1)
     }
 
@@ -726,15 +859,20 @@ impl Memory {
     /// given back.
     fn gone(&mut self, address: u64) {
         let Some(packed) = self.packed.remove(&address) else { return };
+        let mut removed = false;
         for page in address / PAGE..=(address + packed.len - 1) / PAGE {
             let Some(held) = self.pages.get_mut(&page) else { continue };
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
                 self.free.push((held.copy, held.at));
                 self.pages.remove(&page);
-                // SAFETY: an entry of the directory, under the mutex.
+                // SAFETY: an entry of the directory, under the write lock.
                 unsafe { self.entry(page).write_volatile(0) };
+                removed = true;
             }
+        }
+        if removed {
+            FAST_GONE_EPOCH.fetch_add(1, Ordering::Release);
         }
         self.stats.gone += 1;
     }
@@ -821,6 +959,39 @@ impl Memory {
             end += 1;
         }
         self.bring(first, end);
+    }
+
+    /// Returns `true` iff `self.ready(address, len)` is guaranteed to be a
+    /// read-only no-op in `frame` (every page up to the first refused/OOB page
+    /// is already mapped and either not arena-backed or already checked in
+    /// `frame`).
+    fn is_ready_noop(&self, address: u64, len: u64, frame: u64) -> bool {
+        let mut p = address / PAGE;
+        let limit = address.saturating_add(len);
+        while p * PAGE < limit {
+            if self.copy_of(p).is_some() {
+                if self.pages.get(&p).is_some_and(|h| h.looked != frame) {
+                    return false;
+                }
+                p += 1;
+            } else if p < 0x1_0000
+                || p >= u64::from(MEMORY_PAGES) - 1
+                || self.refused.contains(&p)
+            {
+                break;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn publish_spare_ok(&self) {
+        FAST_SPARE_OK.store(
+            self.free.len() >= SPARE || self.pages.len() + self.free.len() >= MOST,
+            Ordering::Release,
+        );
     }
 
     /// Takes the pages `[first, end)` that are in arenas from title memory
@@ -1181,7 +1352,9 @@ impl Memory {
             return;
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
-        let s = std::mem::take(&mut self.stats);
+        let mut s = std::mem::take(&mut self.stats);
+        s.uses[0] += FAST_USES[0].swap(0, Ordering::Relaxed);
+        s.uses[1] += FAST_USES[1].swap(0, Ordering::Relaxed);
         let reserved_chunks: usize = self.reserved.iter().map(|r| r.mapped_chunks).sum();
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas ({} reserved chunks in {} reserved), {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
@@ -1564,12 +1737,164 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
-    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    const READ: usize = usize::MAX - 0x6d;
+    let named_key = |kind: usize, at: u64| usize::MAX - (kind << 26) - (at / PAGE) as usize;
+    let bring_up_key = |copies_len: usize| usize::MAX - (6 << 33) - copies_len;
+    let builds = use_ != Use::Reads;
+    let frame = crate::frame::current();
+    let key = std::ptr::from_ref(heap) as usize;
+
+    if memory_ready_fast_enabled() && !diagnostics_active(builds) && (!builds || !sizes_wait()) {
+        // Tier 1: fully lock-free fast path (no `MEMORY` lock at all).
+        // Valid when frame maintenance already ran, the heap's UAV run covers
+        // all current copies, `list` already did `keep` + `bring_up` for this
+        // `copies_len`, and every candidate address/constant was already
+        // processed on `list`.
+        let dir_gpu = FAST_DIR_GPU.load(Ordering::Acquire);
+        if dir_gpu != 0 && FAST_FRAME.load(Ordering::Acquire) == frame {
+            let copies_len = FAST_COPIES_LEN.load(Ordering::Acquire);
+            if (!builds || FAST_SPARE_OK.load(Ordering::Acquire))
+                && let Some((base, made)) = heap_cache_get(key)
+                && made == copies_len
+                && list.used(READ)
+                && list.used(bring_up_key(copies_len as usize))
+            {
+                let mut all_seen = true;
+                for (i, &c) in constants.iter().enumerate() {
+                    if let Some(&high) = constants.get(i + 1)
+                        && (1..=0x1F).contains(&high)
+                        && c >= 0x1_0000
+                    {
+                        let at = u64::from(c) | u64::from(high) << 32;
+                        if !list.used(named_key(1, at)) {
+                            all_seen = false;
+                            break;
+                        }
+                    }
+                    if builds && (0x0100_0000..0x2000_0000).contains(&c) {
+                        let at = u64::from(c) << 8;
+                        if !list.used(named_key(1, at)) {
+                            all_seen = false;
+                            break;
+                        }
+                    }
+                }
+                if all_seen {
+                    for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
+                        if builds {
+                            if !list.used(usize::MAX - (3 << 33) - (at >> 8) as usize) {
+                                all_seen = false;
+                                break;
+                            }
+                            if written.contains(&at)
+                                && !list.used(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize)
+                            {
+                                all_seen = false;
+                                break;
+                            }
+                        }
+                        if !list.used(named_key(2, at)) {
+                            all_seen = false;
+                            break;
+                        }
+                    }
+                }
+                if all_seen {
+                    FAST_USES[usize::from(builds)].fetch_add(1, Ordering::Relaxed);
+                    return Some(Ready {
+                        directory: dir_gpu,
+                        faults: FAST_FAULTS_GPU.load(Ordering::Relaxed),
+                        base,
+                    });
+                }
+            }
+
+            // Tier 2: shared-read fast path (`MEMORY.read()`) for `Use::Reads`.
+            // Multiple `VICTORY_THIN` threads run concurrently when a new list
+            // or new address on a list only references pages that are already
+            // mapped and checked this frame (or refused), without taking the
+            // exclusive write lock.
+            if !builds {
+                let guard = MEMORY.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(m) = guard.as_ref()
+                    && m.frame == frame
+                    && let Some(&(base, made)) = m.heaps.get(&key)
+                    && made == m.copies.len() as u32
+                {
+                    let mut read_ok = true;
+                    for (i, &c) in constants.iter().enumerate() {
+                        if let Some(&high) = constants.get(i + 1)
+                            && (1..=0x1F).contains(&high)
+                            && c >= 0x1_0000
+                        {
+                            let at = u64::from(c) | u64::from(high) << 32;
+                            if !list.used(named_key(1, at)) && !m.is_ready_noop(at, 1, frame) {
+                                read_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if read_ok {
+                        for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
+                            if list.used(named_key(2, at)) {
+                                continue;
+                            }
+                            let ok = match crate::shadow::in_buffer(at, 1) {
+                                Some(_) => {
+                                    crate::upload::block(at as usize).is_none()
+                                        && m.is_ready_noop(at, 1, frame)
+                                }
+                                None => m.is_ready_noop(at, PAGE, frame),
+                            };
+                            if !ok {
+                                read_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if read_ok {
+                        for (i, &c) in constants.iter().enumerate() {
+                            if let Some(&high) = constants.get(i + 1)
+                                && (1..=0x1F).contains(&high)
+                                && c >= 0x1_0000
+                            {
+                                let at = u64::from(c) | u64::from(high) << 32;
+                                list.first_use(named_key(1, at));
+                            }
+                        }
+                        for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
+                            list.first_use(named_key(2, at));
+                        }
+                        let first_read = list.first_use(READ);
+                        if list.first_use(bring_up_key(m.copies.len())) {
+                            m.bring_up(list);
+                        }
+                        if first_read {
+                            list.keep(&m.faults.0);
+                        }
+                        FAST_USES[0].fetch_add(1, Ordering::Relaxed);
+                        let directory = &m.directory.1;
+                        return Some(Ready {
+                            directory: directory.gpu(directory.span().0),
+                            faults: m.faults.2,
+                            base,
+                        });
+                    }
+                }
+                drop(guard);
+            }
+        }
+    }
+
+    let mut guard = MEMORY.write().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Memory::new();
+        if let Some(m) = guard.as_ref() {
+            FAST_FAULTS_GPU.store(m.faults.2, Ordering::Relaxed);
+            FAST_DIR_GPU.store(m.directory.1.gpu(m.directory.1.span().0), Ordering::Release);
+        }
     }
     let m = guard.as_mut()?;
-    let frame = crate::frame::current();
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
@@ -1578,12 +1903,12 @@ pub(crate) fn ready(
         m.report();
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
+        FAST_FRAME.store(frame, Ordering::Release);
     }
     #[cfg(feature = "diagnostics")]
     if use_ != Use::Reads {
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
     }
-    let builds = use_ != Use::Reads;
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
@@ -1591,8 +1916,7 @@ pub(crate) fn ready(
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
-    const READ: usize = usize::MAX - 0x6d;
-    let named = |kind: usize, at: u64| list.first_use(usize::MAX - (kind << 26) - (at / PAGE) as usize);
+    let named = |kind: usize, at: u64| list.first_use(named_key(kind, at));
     // A title address in two constants (low dword, then bits 32 to 39), or
     // in one in 256-byte units (the builder's alone). A constant that only
     // looks like one names memory nothing reads; one that is not the title's
@@ -1641,8 +1965,9 @@ pub(crate) fn ready(
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
             }
             list.defer_host(move || {
-                if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                if let Some(m) = MEMORY.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     m.land(at);
+                    m.publish_spare_ok();
                 }
             });
             m.bring_up(list);
@@ -1686,7 +2011,7 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
-    let key = std::ptr::from_ref(heap) as usize;
+    m.publish_spare_ok();
     let (base, made) = match m.heaps.get(&key) {
         Some(&run) => run,
         None => {
@@ -1699,10 +2024,12 @@ pub(crate) fn ready(
             (base, 0)
         }
     };
+    let copies_len = m.copies.len() as u32;
     for (n, copy) in m.copies.iter().enumerate().skip(made as usize) {
         heap.raw_uav_at(base + 1 + n as u32, copy.buffer(), 0, copy.len());
     }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
+    m.heaps.insert(key, (base, copies_len));
+    heap_cache_put(key, base, copies_len);
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which
@@ -1710,7 +2037,7 @@ pub(crate) fn ready(
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
     let first_read = list.first_use(READ);
-    if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
+    if list.first_use(bring_up_key(m.copies.len())) {
         m.bring_up(list);
     }
     if first_read {
@@ -1746,7 +2073,7 @@ mod trace {
         said: u32,
     }
 
-    fn on() -> bool {
+    pub(super) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_TRACE").is_some_and(|v| v == "1"))
     }
@@ -1852,7 +2179,7 @@ mod dump {
         }
     }
 
-    fn folder() -> Option<&'static std::path::PathBuf> {
+    pub(super) fn folder() -> Option<&'static std::path::PathBuf> {
         static FOLDER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
         FOLDER.get_or_init(|| std::env::var_os("VICTORY_MEMORY_DUMP").map(Into::into)).as_ref()
     }
@@ -2069,5 +2396,30 @@ mod tests {
         assert_eq!(runs[0].1.len(), 8);
         assert_eq!(runs[1].0, 0x10018);
         assert_eq!(runs[1].1.len(), 4);
+    }
+
+    #[test]
+    fn memory_ready_fast_opt_out_and_heap_cache() {
+        use std::ffi::OsStr;
+        assert!(memory_ready_fast_enabled_from(None));
+        assert!(memory_ready_fast_enabled_from(Some(OsStr::new("1"))));
+        assert!(!memory_ready_fast_enabled_from(Some(OsStr::new("0"))));
+
+        let slots: [HeapCacheSlot; 4] = [const { HeapCacheSlot::empty() }; 4];
+        assert_eq!(heap_cache_get_in(&slots, 0), None);
+        assert_eq!(heap_cache_get_in(&slots, 0x1000), None);
+
+        heap_cache_put_in(&slots, 0x1000, 42, 7);
+        assert_eq!(heap_cache_get_in(&slots, 0x1000), Some((42, 7)));
+        assert_eq!(heap_cache_get_in(&slots, 0x2000), None);
+
+        // Updating `made` in place preserves slot and base.
+        heap_cache_put_in(&slots, 0x1000, 42, 12);
+        assert_eq!(heap_cache_get_in(&slots, 0x1000), Some((42, 12)));
+
+        // Second distinct heap occupies the next slot.
+        heap_cache_put_in(&slots, 0x2000, 99, 12);
+        assert_eq!(heap_cache_get_in(&slots, 0x2000), Some((99, 12)));
+        assert_eq!(heap_cache_get_in(&slots, 0x1000), Some((42, 12)));
     }
 }
