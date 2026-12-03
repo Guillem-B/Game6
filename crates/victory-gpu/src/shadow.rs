@@ -6207,7 +6207,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = !crate::residency::vram_capped_lately()
+        && host.video_memory().is_none_or(|[budget, used, ..]| {
+            let eff = crate::residency::vram_effective_budget(budget);
+            used.saturating_add(len) < eff / 100 * 95
+        });
     let (staging, data) = host.shared_buffer(len)?;
     let len_usize = len as usize;
     let reserved = room

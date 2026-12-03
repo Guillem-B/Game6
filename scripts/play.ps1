@@ -71,10 +71,16 @@ if ($RayTracing) {
     $settings.VICTORY_BVH_BUILDER = '1'
     $settings.VICTORY_MEMORY_CARD_MB = '2048'
     if (-not $settings.ContainsKey('VICTORY_VRAM_CAP_MB')) {
-        $settings.VICTORY_VRAM_CAP_MB = '11200'
+        $settings.VICTORY_VRAM_CAP_MB = '12400'
     }
     if (-not $settings.ContainsKey('VICTORY_WC_NO_BACK_MIN_KB')) {
         $settings.VICTORY_WC_NO_BACK_MIN_KB = '1024'
+    }
+    if (-not $settings.ContainsKey('VICTORY_POOL_BLOCK_MB')) {
+        $settings.VICTORY_POOL_BLOCK_MB = '16'
+    }
+    if (-not $settings.ContainsKey('VICTORY_RIPE_BLOCKS')) {
+        $settings.VICTORY_RIPE_BLOCKS = '4'
     }
 }
 if ($SkipIntro) { $settings.VICTORY_KEYS = $skipIntroKeys }
