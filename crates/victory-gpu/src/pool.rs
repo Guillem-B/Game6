@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -51,6 +51,35 @@ const SPARE_KEPT: usize = 64;
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+/// Cached VRAM pressure state (above ~85 % of effective budget or capped).
+static VRAM_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+/// Hysteresis slack for `VICTORY_POOL_TRIM`: keep up to 256 MiB of aggregate
+/// free space in normal operation, tightened to 64 MiB under VRAM pressure.
+const POOL_TRIM_SLACK_NORMAL: u64 = 256 << 20;
+const POOL_TRIM_SLACK_PRESSURE: u64 = 64 << 20;
+
+/// `VICTORY_POOL_TRIM`: release 100% empty pool blocks whenever aggregate free
+/// space exceeds the hysteresis slack (256 MiB normal, 64 MiB under VRAM
+/// pressure; enabled by default, `0` disables).
+pub(crate) fn trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_TRIM").is_none_or(|v| v != "0"))
+}
+
+fn trim_slack_bytes(vram_pressure: bool) -> u64 {
+    if vram_pressure { POOL_TRIM_SLACK_PRESSURE } else { POOL_TRIM_SLACK_NORMAL }
+}
+
+fn is_vram_pressure(memory: Option<[u64; 4]>) -> bool {
+    match memory {
+        Some([budget, used, ..]) => {
+            let effective = crate::residency::vram_effective_budget(budget);
+            effective > 0 && u128::from(used) * 100 >= u128::from(effective) * 85
+        }
+        None => false,
+    }
+}
 
 /// `VICTORY_POOL_RECLAIM`: sweep empty 64 MiB texture blocks as soon as VRAM
 /// reaches 85 % of budget (even without `VICTORY_RESIDENCY=1`; `0`: as before;
@@ -69,6 +98,8 @@ pub(crate) fn reclaim_on() -> bool {
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let vram_capped = crate::residency::vram_capped(memory);
+    let vram_pressure = vram_capped || is_vram_pressure(memory);
+    VRAM_PRESSURE.store(vram_pressure, Ordering::Relaxed);
     if !crate::residency::on() {
         let limit = if vram_capped {
             0
@@ -76,7 +107,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             spares(memory, crate::host::keep_freed())
         };
         SPARES.store(limit, Ordering::Relaxed);
-        if (vram_capped || (reclaim_on() && limit < SPARE_KEPT))
+        if (vram_capped || trim_on() || (reclaim_on() && limit < SPARE_KEPT))
             && let Ok(mut pool) = TEXTURES.try_lock()
         {
             pool.reclaim(now(), limit, true);
@@ -273,6 +304,10 @@ impl Ranges {
     fn whole(&self, size: u64) -> bool {
         self.0.get(&0) == Some(&size)
     }
+
+    fn free_bytes(&self) -> u64 {
+        self.0.values().copied().sum()
+    }
 }
 
 /// A part of a block.
@@ -468,6 +503,28 @@ impl<B: Clone> Pool<B> {
                 }
             }
         }
+        if trim_on() && (sweep || any) {
+            self.trim_empty_blocks(block_size, trim_slack_bytes(VRAM_PRESSURE.load(Ordering::Relaxed)));
+        }
+    }
+
+    /// Releases 100% empty (and already rested/fence-safe) blocks while the
+    /// pool's aggregate free space exceeds `slack_bytes`. Never drops a block
+    /// that still has live or resting allocations.
+    fn trim_empty_blocks(&mut self, block_size: u64, slack_bytes: u64) -> usize {
+        let mut total_free: u64 = self.blocks.iter().flatten().map(|b| b.free.free_bytes()).sum();
+        let mut dropped = 0;
+        for block in &mut self.blocks {
+            if total_free <= slack_bytes {
+                break;
+            }
+            if block.as_ref().is_some_and(|b| b.free.whole(block_size)) {
+                *block = None;
+                total_free = total_free.saturating_sub(block_size);
+                dropped += 1;
+            }
+        }
+        dropped
     }
 
     fn blocks(&self) -> usize {
@@ -1281,5 +1338,57 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn trim_empty_blocks_respects_hysteresis_and_keeps_live_blocks() {
+        let block_size = 32 << 20; // 32 MiB
+        let mut pool = Pool::<u64>::new(64);
+        // Create 10 empty blocks (320 MiB total free) + 1 live block (half used).
+        for id in 0..10u64 {
+            pool.blocks.push(Some(Block {
+                memory: id,
+                free: Ranges::new(block_size),
+                used_to: 0,
+                made: 0,
+                since: 0,
+            }));
+        }
+        let mut live_free = Ranges::new(block_size);
+        let taken = live_free.take(block_size / 2, 65536);
+        assert!(taken.is_some());
+        pool.blocks.push(Some(Block {
+            memory: 99,
+            free: live_free,
+            used_to: block_size / 2,
+            made: 0,
+            since: 0,
+        }));
+
+        // Normal regime: 256 MiB hysteresis slack.
+        // Total free = 320 + 16 = 336 MiB -> drops 3 empty blocks (96 MiB), leaving 240 MiB <= 256 MiB.
+        assert_eq!(trim_slack_bytes(false), 256 << 20);
+        let dropped = pool.trim_empty_blocks(block_size, trim_slack_bytes(false));
+        assert_eq!(dropped, 3);
+        assert_eq!(pool.blocks(), 8); // 7 empty + 1 live
+        // Live block (id 99) is never dropped.
+        assert!(pool.blocks.iter().flatten().any(|b| b.memory == 99));
+
+        // Second call in normal regime drops nothing (hysteresis holds).
+        assert_eq!(pool.trim_empty_blocks(block_size, trim_slack_bytes(false)), 0);
+
+        // Under VRAM pressure: 64 MiB hysteresis slack.
+        // Total free = 7 * 32 + 16 = 240 MiB -> drops 6 empty blocks (192 MiB), leaving 48 MiB <= 64 MiB.
+        assert_eq!(trim_slack_bytes(true), 64 << 20);
+        let dropped_pressure = pool.trim_empty_blocks(block_size, trim_slack_bytes(true));
+        assert_eq!(dropped_pressure, 6);
+        assert_eq!(pool.blocks(), 2); // 1 empty + 1 live
+        assert!(pool.blocks.iter().flatten().any(|b| b.memory == 99));
+
+        // Even with 0 slack, the live block is never removed.
+        let dropped_zero = pool.trim_empty_blocks(block_size, 0);
+        assert_eq!(dropped_zero, 1);
+        assert_eq!(pool.blocks(), 1);
+        assert_eq!(pool.blocks.iter().flatten().next().unwrap().memory, 99);
     }
 }

@@ -196,11 +196,17 @@ struct ReservedQueue {
 }
 
 static RESERVED_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RESERVED_VRAM_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RESERVED_QUEUE: Mutex<ReservedQueue> = Mutex::new(ReservedQueue {
     tile_maps: Vec::new(),
     uploads: Vec::new(),
     ring: Vec::new(),
 });
+
+/// Total VRAM bytes currently backed by reserved BVH arena 64 MiB chunks.
+pub(crate) fn reserved_vram_bytes() -> u64 {
+    RESERVED_VRAM_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Pure layout calculation for a chunk & page inside a single reserved arena.
 /// Returns `Some((chunk_byte_offset, page_byte_offset))` if within the
@@ -667,6 +673,7 @@ impl Memory {
         let copy = arena.copy;
         arena.heaps.push(heap);
         arena.mapped_chunks += 1;
+        RESERVED_VRAM_BYTES.fetch_add(ARENA, std::sync::atomic::Ordering::Relaxed);
         // The lowest offset first.
         self.free.extend(
             (0..PAGES_PER_CHUNK)

@@ -295,6 +295,15 @@ pub(crate) fn mirror_idle_ms() -> u64 {
     )
 }
 
+/// Explicit VRAM headroom (1024 MiB) reserved when the BVH builder or
+/// reserved BVH arena is active.
+const BVH_VRAM_HEADROOM_BYTES: u64 = 1024 * MIB;
+
+fn bvh_builder_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
 /// Explicit local-VRAM hard cap in bytes (`VICTORY_VRAM_CAP_MB`, default
 /// `13824` MiB = 13.5 GiB; `0` disables).
 pub(crate) fn vram_cap_bytes() -> Option<u64> {
@@ -308,26 +317,63 @@ pub(crate) fn vram_cap_bytes() -> Option<u64> {
     })
 }
 
-/// Effective local VRAM budget clamped by the explicit VRAM cap (if enabled).
-pub(crate) fn vram_effective_budget(budget: u64) -> u64 {
-    match vram_cap_bytes() {
-        Some(cap) => budget.min(cap),
-        None => budget,
+/// Pure helper computing the effective local VRAM budget given DXGI's `budget`,
+/// optional explicit `cap`, whether `VICTORY_BVH_BUILDER=1`, and the current
+/// `reserved_vram` bytes mapped by the BVH arena.
+///
+/// When BVH is active (`bvh_builder || reserved_vram > 0`), reserves `1024 MiB`
+/// of headroom below `budget`: `min(cap, budget - 1024 MiB)`.
+fn effective_vram_budget(budget: u64, cap: Option<u64>, bvh_builder: bool, reserved_vram: u64) -> u64 {
+    let headroom_budget = if bvh_builder || reserved_vram > 0 {
+        budget.saturating_sub(BVH_VRAM_HEADROOM_BYTES)
+    } else {
+        budget
+    };
+    match cap {
+        Some(c) => headroom_budget.min(c),
+        None => headroom_budget,
     }
 }
 
-fn is_vram_capped(memory: Option<[u64; 4]>, cap: Option<u64>) -> bool {
-    match (memory, cap) {
-        (Some([_budget, used, ..]), Some(cap)) => used >= cap,
-        _ => false,
+/// Effective local VRAM budget clamped by the explicit VRAM cap (if enabled)
+/// and BVH headroom when `VICTORY_BVH_BUILDER=1` or `memory::reserved_vram_bytes() > 0`.
+pub(crate) fn vram_effective_budget(budget: u64) -> u64 {
+    effective_vram_budget(budget, vram_cap_bytes(), bvh_builder_on(), crate::memory::reserved_vram_bytes())
+}
+
+fn is_vram_capped_with_bvh(
+    memory: Option<[u64; 4]>,
+    cap: Option<u64>,
+    bvh_builder: bool,
+    reserved_vram: u64,
+) -> bool {
+    let Some([budget, used, ..]) = memory else {
+        return false;
+    };
+    if cap.is_some_and(|c| used >= c) {
+        return true;
     }
+    if (bvh_builder || reserved_vram > 0) && budget > 0 {
+        return u128::from(used) * 100 >= u128::from(budget) * 88;
+    }
+    false
+}
+
+#[cfg(test)]
+fn is_vram_capped(memory: Option<[u64; 4]>, cap: Option<u64>) -> bool {
+    is_vram_capped_with_bvh(memory, cap, false, 0)
 }
 
 /// True when local VRAM usage has reached or exceeded the explicit hard cap
-/// (`VICTORY_VRAM_CAP_MB`, default ~13.5 GiB). Also refreshes the cached
-/// `VRAM_CAPPED` flag for fast-path callers.
+/// (`VICTORY_VRAM_CAP_MB`, default ~13.5 GiB), or 88 % of DXGI budget while
+/// BVH is active. Also refreshes the cached `VRAM_CAPPED` flag for fast-path callers.
 pub(crate) fn vram_capped(memory: Option<[u64; 4]>) -> bool {
-    let capped = is_vram_capped(memory, vram_cap_bytes());
+    let capped = is_vram_capped_with_bvh(
+        memory,
+        vram_cap_bytes(),
+        bvh_builder_on(),
+        crate::memory::reserved_vram_bytes(),
+    );
     let was = VRAM_CAPPED.swap(capped, Ordering::Relaxed);
     if capped && !was {
         if let Some([budget, used, ..]) = memory {
@@ -408,6 +454,28 @@ mod tests {
         assert!(is_vram_capped(Some([16 * GIB, 14 * GIB, 0, 0]), cap));
         assert!(!is_vram_capped(Some([16 * GIB, 15 * GIB, 0, 0]), None));
         assert!(!is_vram_capped(None, cap));
+    }
+
+    #[test]
+    fn effective_vram_budget_accounts_for_bvh_headroom() {
+        let budget = 14 * GIB;
+        let cap = Some(DEFAULT_VRAM_CAP_MB * MIB); // 13,824 MiB = 13.5 GiB
+        // Without BVH builder and with 0 reserved VRAM: min(cap, budget).
+        assert_eq!(effective_vram_budget(budget, cap, false, 0), DEFAULT_VRAM_CAP_MB * MIB);
+        assert_eq!(effective_vram_budget(budget, None, false, 0), budget);
+
+        // With reserved_vram_bytes > 0: min(cap, budget - 1024 MiB) = 13 GiB.
+        assert_eq!(effective_vram_budget(budget, cap, false, 64 * MIB), 13 * GIB);
+        // With VICTORY_BVH_BUILDER=1 even before chunks are mapped: 13 GiB.
+        assert_eq!(effective_vram_budget(budget, cap, true, 0), 13 * GIB);
+        // With explicit lower cap (11,200 MiB): cap wins over budget - 1024 MiB.
+        assert_eq!(effective_vram_budget(budget, Some(11_200 * MIB), true, 1730 * MIB), 11_200 * MIB);
+
+        // 88% eviction trigger under BVH: 14 GiB * 0.88 = 12.32 GiB.
+        assert!(!is_vram_capped_with_bvh(Some([budget, 12 * GIB, 0, 0]), cap, false, 64 * MIB));
+        assert!(is_vram_capped_with_bvh(Some([budget, 12_700 * MIB, 0, 0]), cap, false, 64 * MIB));
+        // Without BVH, 12.7 GiB is below the 13.5 GiB cap.
+        assert!(!is_vram_capped_with_bvh(Some([budget, 12_700 * MIB, 0, 0]), cap, false, 0));
     }
 
     #[test]
