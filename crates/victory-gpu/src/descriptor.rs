@@ -1493,21 +1493,43 @@ fn wait_for(resource: usize, handle: u64) {
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in made {
-        let handles = WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
-        for handle in handles.into_iter().flatten() {
+    if made.is_empty() {
+        return;
+    }
+    let mut pending: Vec<(usize, Vec<u64>)> = Vec::new();
+    {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        for resource in made {
+            if let Some(handles) = waiting.remove(&resource)
+                && !handles.is_empty()
+            {
+                pending.push((resource, handles));
+            }
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut last_heap: Option<(u64, u64, usize)> = None;
+    for (resource, handles) in pending {
+        for handle in handles {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).
             // (Looked up first: the handle is read only while its heap is
             // there.)
             // (The heap stays while the lock is held: `mirror`.)
-            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-            let Some(&(_, _, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
-                continue;
+            let at = if let Some((start, end, at)) = last_heap
+                && (start..end).contains(&handle)
+            {
+                at
+            } else {
+                let Some(&(start, end, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
+                    continue;
+                };
+                last_heap = Some((start, end, at));
+                at
             };
             // SAFETY: a registered heap, live while the lock is held.
             let heap = unsafe { &*(at as *const Heap) };
