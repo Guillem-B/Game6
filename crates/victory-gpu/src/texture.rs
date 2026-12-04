@@ -191,6 +191,12 @@ unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
+impl Drop for Through {
+    fn drop(&mut self) {
+        crate::host::retire_resource(self.buffer.clone());
+    }
+}
+
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
