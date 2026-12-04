@@ -174,6 +174,8 @@ try {
             @{ Title = 'SUBMIT PROFILE';          Pattern = 'submit profile per frame';                                               Tail = 10 }
             @{ Title = 'FRONT COPY PROFILE';      Pattern = 'front copy profile per frame';                                           Tail = 10 }
             @{ Title = 'BIND PROFILE & THIN';     Pattern = 'bind profile per frame|list calls translated by threads of ours';        Tail = 12 }
+            @{ Title = 'THIN & INDIRECT OPS';     Pattern = 'thin top ops per frame|indirect profile per frame';                      Tail = 8 }
+            @{ Title = 'ASYNC SUBMIT & BEHIND';   Pattern = 'submissions prepared by a thread|behind profile per frame';              Tail = 8 }
             @{ Title = 'RT STAMPS';               Pattern = 'rt stamps per frame';                                                    Tail = 10 }
             @{ Title = 'MEMORY / VRAM / SHARED';  Pattern = 'title memory by address:|shared breakdown|vram_used_mb|pool_free_mb|vram_breakdown';    Tail = 10 }
             @{ Title = 'DIAG 22.7';               Pattern = 'diag_22_7:';                                                             Tail = 10 }

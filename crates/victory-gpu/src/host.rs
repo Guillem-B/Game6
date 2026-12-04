@@ -1039,6 +1039,16 @@ fn metrics_csv_writer() -> Option<&'static (std::time::Instant, Mutex<std::io::B
         .as_ref()
 }
 
+/// Per-second breakdown of `behind` thread work outside `SUBMIT_PROF`
+/// (`VICTORY_SUBMIT_PROFILE=1`), in nanoseconds:
+/// [0]=collect_ask, [1]=card_steps, [2]=wait_flights, [3]=post_submit, [4]=present.
+static BEHIND_PROF: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+pub(crate) fn note_behind_present_ns(ns: u64) {
+    BEHIND_PROF[4].fetch_add(ns, Ordering::Relaxed);
+}
+
 fn submit_profile_line(frames: f64) {
     let profile_on = submit_profile_on();
     let csv = metrics_csv_writer();
@@ -1070,6 +1080,12 @@ fn submit_profile_line(frames: f64) {
         );
         tracing::info!(
             "front copy profile per frame (VICTORY_SUBMIT_PROFILE=1): front_copy {front_copy:.1} ms wall | watch_locks {watch_lock_ms:.2} ms (journal {watch_journal_ms:.2}, guards {watch_guards_ms:.2}, asking {watch_asking_ms:.2}) | copy_mapped {copy_mapped_ms:.2} ms ({copy_mapped_mb:.2} MB)"
+        );
+        let behind_ms = [0, 1, 2, 3, 4]
+            .map(|i| BEHIND_PROF[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+        tracing::info!(
+            "behind profile per frame (VICTORY_SUBMIT_PROFILE=1): collect_ask {:.1}, card_steps {:.1}, wait_flights {:.1}, post_submit {:.1}, present {:.1}",
+            behind_ms[0], behind_ms[1], behind_ms[2], behind_ms[3], behind_ms[4],
         );
         if let Some((working, private, free, commit, _, _)) = ram {
             tracing::info!(
@@ -3097,6 +3113,43 @@ struct CardPlan {
     sends: Option<send::Memory>,
     /// With [`upq`]: the copy list and buffer what went up came through.
     up: Option<upq::Slot>,
+}
+
+/// `VICTORY_REFRESH_COALESCE=0`: disable looking back up to 16 trailing
+/// `Step::Refresh` entries when coalescing adjacent/overlapping refreshes.
+fn refresh_coalesce() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_COALESCE").is_none_or(|v| v != "0"))
+}
+
+const REFRESH_COALESCE_WINDOW: usize = 16;
+
+/// Scans up to `REFRESH_COALESCE_WINDOW` trailing steps from the back of
+/// `steps`, stopping immediately at any non-refresh step. If a refresh for the
+/// same buffer overlaps or is strictly adjacent to `[address, address + len)`,
+/// expands it in-place and returns `true`.
+fn try_coalesce_refresh<S, T>(
+    steps: &mut [S],
+    target: &std::sync::Arc<T>,
+    address: usize,
+    len: usize,
+    mut as_refresh: impl FnMut(&mut S) -> Option<(&std::sync::Arc<T>, &mut usize, &mut usize)>,
+) -> bool {
+    let end = address.saturating_add(len);
+    for step in steps.iter_mut().rev().take(REFRESH_COALESCE_WINDOW) {
+        let Some((prev_shadow, prev_addr, prev_len)) = as_refresh(step) else {
+            break;
+        };
+        if std::sync::Arc::ptr_eq(prev_shadow, target) {
+            let prev_end = prev_addr.saturating_add(*prev_len);
+            if address <= prev_end && *prev_addr <= end {
+                *prev_addr = (*prev_addr).min(address);
+                *prev_len = prev_end.max(end) - *prev_addr;
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -6163,6 +6216,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        let post_t = submit_profile_on().then(std::time::Instant::now);
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {
@@ -6207,6 +6261,9 @@ impl Host {
         drop(submitted);
         let _landing = crate::timeline::span("landed lists reset and given back");
         land();
+        if let Some(t) = post_t {
+            BEHIND_PROF[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -6569,11 +6626,16 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
+        let prof_on = submit_profile_on();
         // Etapa 20.1 (`VICTORY_ASK_FIRST`): dispatch `ask_once` onto its
         // reusable worker thread as soon as the submission lock is acquired,
         // overlapping it with card planning, flight checks, and sweep.
         let mut ask_first_pending = if crate::watch::once() && Self::ask_first() {
+            let t = prof_on.then(std::time::Instant::now);
             let ranges: std::sync::Arc<[(usize, usize)]> = Self::collect_ask_ranges(runs).into();
+            if let Some(t) = t {
+                BEHIND_PROF[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             let pending = crate::watch::ask_once_begin(std::sync::Arc::clone(&ranges));
             Some((ranges, pending))
         } else {
@@ -6588,10 +6650,15 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
+        let card_steps_t = prof_on.then(std::time::Instant::now);
         let own = if late { self.card_steps(runs) } else { None };
+        if let Some(t) = card_steps_t {
+            BEHIND_PROF[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
+        let wait_flights_t = prof_on.then(std::time::Instant::now);
         let mut waited_flights = false;
         if !late {
             let had_flights = flying();
@@ -6612,6 +6679,9 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
                 self.settle(&mut submitted, why);
             }
             waited_flights = true;
+        }
+        if let Some(t) = wait_flights_t {
+            BEHIND_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
@@ -6644,6 +6714,7 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
         };
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
         stage.next("submit: the sweep");
+        let sweep_t = prof_on.then(std::time::Instant::now);
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -6666,6 +6737,9 @@ fn collect_ask_ranges(runs: &[&HostList]) -> Vec<(usize, usize)> {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        }
+        if let Some(t) = sweep_t {
+            BEHIND_PROF[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
@@ -8280,16 +8354,13 @@ impl HostList {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
-            if let Some(Step::Refresh(prev_shadow, prev_addr, prev_len)) = deferred.copies.last_mut()
-                && std::sync::Arc::ptr_eq(prev_shadow, shadow)
+            if refresh_coalesce()
+                && try_coalesce_refresh(&mut deferred.copies, shadow, address, len, |step| match step {
+                    Step::Refresh(prev_shadow, prev_addr, prev_len) => Some((prev_shadow, prev_addr, prev_len)),
+                    _ => None,
+                })
             {
-                let prev_end = prev_addr.saturating_add(*prev_len);
-                let end = address.saturating_add(len);
-                if address <= prev_end && end >= *prev_addr {
-                    *prev_addr = (*prev_addr).min(address);
-                    *prev_len = prev_end.max(end) - *prev_addr;
-                    return;
-                }
+                return;
             }
             deferred
                 .copies
@@ -12941,6 +13012,62 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn refresh_coalesce_merges_adjacent_and_overlapping_without_crossing_barriers() {
+        use std::sync::Arc;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum TestStep {
+            Refresh(Arc<u32>, usize, usize),
+            GpuWrite,
+            Copy,
+        }
+
+        let push = |steps: &mut Vec<TestStep>, s: &Arc<u32>, at: usize, len: usize| -> bool {
+            let merged = super::try_coalesce_refresh(steps, s, at, len, |step| match step {
+                TestStep::Refresh(prev_s, prev_at, prev_len) => Some((prev_s, prev_at, prev_len)),
+                _ => None,
+            });
+            if !merged {
+                steps.push(TestStep::Refresh(Arc::clone(s), at, len));
+            }
+            merged
+        };
+
+        let a = Arc::new(1u32);
+        let b = Arc::new(2u32);
+        let mut steps = Vec::new();
+
+        // Initial refresh on A and interleaved refresh on B.
+        assert!(!push(&mut steps, &a, 100, 20));
+        assert!(!push(&mut steps, &b, 500, 16));
+        assert_eq!(steps.len(), 2);
+
+        // Strictly adjacent on A across B's refresh -> coalesces in-place into A[100..140).
+        assert!(push(&mut steps, &a, 120, 20));
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0], TestStep::Refresh(Arc::clone(&a), 100, 40));
+
+        // Overlapping on the left side of A -> coalesces into A[90..140).
+        assert!(push(&mut steps, &a, 90, 15));
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0], TestStep::Refresh(Arc::clone(&a), 90, 50));
+
+        // Gap on A (starts at 141 > 140) -> MUST NOT merge.
+        assert!(!push(&mut steps, &a, 141, 10));
+        assert_eq!(steps.len(), 3);
+
+        // GpuWrite barrier in the middle -> MUST stop immediately and NOT merge with A[141..151).
+        steps.push(TestStep::GpuWrite);
+        assert!(!push(&mut steps, &a, 151, 10));
+        assert_eq!(steps.len(), 5);
+
+        // Copy barrier in the middle -> MUST stop immediately and NOT merge with A[151..161).
+        steps.push(TestStep::Copy);
+        assert!(!push(&mut steps, &a, 161, 10));
+        assert_eq!(steps.len(), 7);
     }
 }
 

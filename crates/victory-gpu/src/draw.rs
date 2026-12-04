@@ -417,6 +417,10 @@ struct MemoryReadyCache {
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// Last resolved host pipeline: `(title_pipeline, host_pipeline, is_builder)`.
+    /// Populated only when `host_pipeline` returns `Some(p)` and invalidated
+    /// whenever `self.pipeline` changes or `State` is reset.
+    cached_pipeline: Option<(usize, &'static HostPipeline, bool)>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     memory_ready_cache: MemoryReadyCache,
@@ -1311,7 +1315,39 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        self.pipeline = pipeline as usize;
+        let next = pipeline as usize;
+        if self.pipeline != next {
+            self.pipeline = next;
+            self.cached_pipeline = None;
+        }
+    }
+
+    /// Resolves the current title pipeline to its host pipeline and `is_builder` flag,
+    /// reusing `self.cached_pipeline` when `VICTORY_INDIRECT_PREBIND_FAST` is enabled.
+    fn resolve_pipeline(&mut self) -> Option<(&'static HostPipeline, bool)> {
+        if indirect_prebind_fast()
+            && let Some((key, p, is_builder)) = self.cached_pipeline
+            && key == self.pipeline
+        {
+            return Some((p, is_builder));
+        }
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        let is_builder = crate::pipeline::is_builder(self.pipeline as This);
+        if indirect_prebind_fast() {
+            self.cached_pipeline = Some((self.pipeline, p, is_builder));
+        }
+        Some((p, is_builder))
+    }
+
+    /// Like [`State::resolve_pipeline`], without mutating the cache.
+    fn cached_host_pipeline(&self) -> Option<&'static HostPipeline> {
+        if indirect_prebind_fast()
+            && let Some((key, p, _)) = self.cached_pipeline
+            && key == self.pipeline
+        {
+            return Some(p);
+        }
+        crate::pipeline::host_pipeline(self.pipeline as This)
     }
 }
 
@@ -1789,7 +1825,7 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some((p, _)) = self.resolve_pipeline() else {
             return false;
         };
         self.prepare_with(list, p, indexed, mesh)
@@ -3249,28 +3285,54 @@ impl State {
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
-        if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            {
-                crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
-                self.list_dropped_roots([x, y, z]);
+        let (p, is_builder) = if indirect_prebind_fast()
+            && let Some((key, cached_p, cached_builder)) = self.cached_pipeline
+            && key == self.pipeline
+        {
+            if cached_builder && !crate::pipeline::builder_runs() {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
+                    self.list_dropped_roots([x, y, z]);
+                }
+                return;
             }
-            return;
-        }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            once!(
-                pipeline = format_args!("{:#x}", self.pipeline),
-                "a dispatch without a host pipeline dropped"
-            );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-            crate::diag_22_7::note_missing_pipeline(self.pipeline as This);
-            #[cfg(feature = "diagnostics")]
-            {
-                crate::pipeline::note_drop(self.pipeline as This);
-                self.list_dropped_roots([x, y, z]);
+            (cached_p, cached_builder)
+        } else {
+            let mut is_builder_known = None;
+            if !crate::pipeline::builder_runs() && {
+                let b = crate::pipeline::is_builder(self.pipeline as This);
+                is_builder_known = Some(b);
+                b
+            } {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
+                    self.list_dropped_roots([x, y, z]);
+                }
+                return;
             }
-            return;
+            let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+                once!(
+                    pipeline = format_args!("{:#x}", self.pipeline),
+                    "a dispatch without a host pipeline dropped"
+                );
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::diag_22_7::note_missing_pipeline(self.pipeline as This);
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::pipeline::note_drop(self.pipeline as This);
+                    self.list_dropped_roots([x, y, z]);
+                }
+                return;
+            };
+            let is_builder = is_builder_known.unwrap_or_else(|| crate::pipeline::is_builder(self.pipeline as This));
+            if indirect_prebind_fast() {
+                self.cached_pipeline = Some((self.pipeline, p, is_builder));
+            }
+            (p, is_builder)
         };
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
@@ -3280,7 +3342,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
-            if crate::pipeline::is_builder(self.pipeline as This) {
+            if is_builder {
                 crate::pipeline::builder_rests("one of its dispatches could not be bound");
             }
             return;
@@ -3288,7 +3350,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(feature = "diagnostics")]
-        if crate::pipeline::is_builder(self.pipeline as This) {
+        if is_builder {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
             self.list_dropped_roots([x, y, z]);
         }
@@ -3301,7 +3363,7 @@ impl State {
         let threads = [x, y, z];
         let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
         if size.is_some() {
-            if !crate::pipeline::is_builder(self.pipeline as This) {
+            if !is_builder {
                 once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");
             }
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
@@ -3865,7 +3927,7 @@ impl State {
                     }
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
-                    self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+                    self.drew(list, self.cached_host_pipeline());
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -4439,7 +4501,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, self.cached_host_pipeline());
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -4453,7 +4515,7 @@ impl State {
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+        self.cached_host_pipeline().is_some_and(|p| p.rects)
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
@@ -4545,7 +4607,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, self.cached_host_pipeline());
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -4558,9 +4620,10 @@ impl State {
 }
 
 /// Per-second breakdown of `State::execute_indirect` (`VICTORY_SUBMIT_PROFILE=1`).
-/// [0]=batch_hits, [1]=clamp_hits, [2]=bind_us, [3]=d3d_us.
-static INDIRECT_PROF: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// [0]=batch_hits, [1]=clamp_hits, [2]=bind_us, [3]=d3d_us,
+/// [4]=pipe_us, [5]=refresh_us, [6]=batch_us.
+static INDIRECT_PROF: [std::sync::atomic::AtomicU64; 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// Per-second breakdown of `State::bind` (`VICTORY_SUBMIT_PROFILE=1`).
 /// [0]=early_textures_us, [1]=tables_us, [2]=memory_ready_us, [3]=heap_textures_us, [4]=calls.
@@ -4575,9 +4638,15 @@ pub(crate) fn indirect_profile_line(frames: f64) {
     let clamp_hits = INDIRECT_PROF[1].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
     let bind_us = INDIRECT_PROF[2].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
     let d3d_us = INDIRECT_PROF[3].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+    let pipe_us = INDIRECT_PROF[4].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+    let refresh_us = INDIRECT_PROF[5].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+    let batch_us = INDIRECT_PROF[6].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
     if batch_hits > 0.0 || clamp_hits > 0.0 {
         tracing::info!(
-            "indirect profile per frame (VICTORY_SUBMIT_PROFILE=1): batch_hits {batch_hits:.0}, clamp_hits {clamp_hits:.0}, bind_us {bind_us:.0} ({:.2} ms), d3d_us {d3d_us:.0} ({:.2} ms)",
+            "indirect profile per frame (VICTORY_SUBMIT_PROFILE=1): batch_hits {batch_hits:.0}, clamp_hits {clamp_hits:.0}, pipe_us {pipe_us:.0} ({:.2} ms), refresh_us {refresh_us:.0} ({:.2} ms), batch_us {batch_us:.0} ({:.2} ms), bind_us {bind_us:.0} ({:.2} ms), d3d_us {d3d_us:.0} ({:.2} ms)",
+            pipe_us / 1000.0,
+            refresh_us / 1000.0,
+            batch_us / 1000.0,
             bind_us / 1000.0,
             d3d_us / 1000.0,
         );
@@ -4638,38 +4707,41 @@ impl State {
     }
 
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
-    /// is, from the open batch or a new one ([`batches`]). `None` if it
-    /// cannot be clamped in one.
-    fn batched(
-        &mut self,
+    /// is inside `batch` (opening a new batch if needed, [`batches`]). Returns
+    /// the byte offset in `batch.as_ref().unwrap().scratch`, or `None` if it
+    /// cannot be clamped in a batch.
+    fn batched_at(
+        batch: &mut Option<Batch>,
+        host_pipeline: &mut usize,
+        host_roots: &mut [usize; 2],
         list: &HostList,
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
         kind: u32,
-    ) -> Option<(ID3D12Resource, u64)> {
+    ) -> Option<u64> {
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
         let reset_id = list.reset_id();
-        if self.batch.as_ref().is_some_and(|b| b.reset_id != reset_id) {
-            self.batch = None;
+        if batch.as_ref().is_some_and(|b| b.reset_id != reset_id) {
+            *batch = None;
         }
         // A draw after dispatches waits for them.
-        if kind != DISPATCH {
-            self.synced();
+        if kind != DISPATCH && batch.as_ref().is_some_and(|b| b.wrote) {
+            *batch = None;
         }
         let (id, offset) = (args.id(), args.offset(arguments));
-        if let Some(b) = &mut self.batch
+        if let Some(b) = batch
             && let Some(at) = b.table.place(id, offset, kind)
         {
-            return Some((b.scratch.clone(), at));
+            return Some(at);
         }
-        self.batch = None;
+        *batch = None;
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
-        self.host_pipeline = 0;
-        self.host_roots[1] = 0;
+        *host_pipeline = 0;
+        host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
-        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, reset_id });
-        Some((scratch, at))
+        *batch = Some(Batch { table, scratch, wrote: false, reset_id });
+        Some(at)
     }
 
     /// Indirect execution of a one-argument signature of `kind` (PC
@@ -4685,6 +4757,11 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        enum BoundedArg {
+            Batch,
+            Owned(ID3D12Resource),
+        }
+
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -4694,11 +4771,58 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
-        if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::BuilderOff, || {
-                crate::pipeline::diag_key(self.pipeline as This)
-            });
-            return false;
+        let prof_on = crate::host::submit_profile_on();
+        let prebind_fast = indirect_prebind_fast();
+        let pipe_t = prof_on.then(std::time::Instant::now);
+        let p: &'static HostPipeline = if prebind_fast
+            && let Some((cached_key, cached_p, cached_builder)) = self.cached_pipeline
+            && cached_key == self.pipeline
+        {
+            if cached_builder && !crate::pipeline::builder_runs() {
+                if let Some(t) = pipe_t {
+                    INDIRECT_PROF[4].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::BuilderOff, || {
+                    crate::pipeline::diag_key(self.pipeline as This)
+                });
+                return false;
+            }
+            cached_p
+        } else {
+            let mut is_builder_known = None;
+            if !crate::pipeline::builder_runs() && {
+                let b = crate::pipeline::is_builder(self.pipeline as This);
+                is_builder_known = Some(b);
+                b
+            } {
+                if let Some(t) = pipe_t {
+                    INDIRECT_PROF[4].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::BuilderOff, || {
+                    crate::pipeline::diag_key(self.pipeline as This)
+                });
+                return false;
+            }
+            let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+                if let Some(t) = pipe_t {
+                    INDIRECT_PROF[4].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                crate::diag_22_7::note_missing_pipeline(self.pipeline as This);
+                crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::MissingPipeline, || {
+                    crate::pipeline::diag_key(self.pipeline as This)
+                });
+                #[cfg(feature = "diagnostics")]
+                crate::pipeline::note_drop(self.pipeline as This);
+                return false;
+            };
+            if prebind_fast {
+                let is_builder = is_builder_known.unwrap_or_else(|| crate::pipeline::is_builder(self.pipeline as This));
+                self.cached_pipeline = Some((self.pipeline, p, is_builder));
+            }
+            p
+        };
+        if let Some(t) = pipe_t {
+            INDIRECT_PROF[4].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -4708,15 +4832,6 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            crate::diag_22_7::note_missing_pipeline(self.pipeline as This);
-            crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::MissingPipeline, || {
-                crate::pipeline::diag_key(self.pipeline as This)
-            });
-            #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
-            return false;
-        };
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
@@ -4756,7 +4871,28 @@ impl State {
         let len = u64::from(stride) * u64::from(max.max(1));
         let fast = indirect_fast();
         let buf_epoch = if fast { crate::shadow::buffers_changed() } else { 0 };
-        let args = if fast
+        let mut owned_args: Option<std::sync::Arc<crate::shadow::Shadow>> = None;
+        let args: &std::sync::Arc<crate::shadow::Shadow> = if fast && prebind_fast {
+            let hit = self.indirect_args_epoch == buf_epoch
+                && self.indirect_args_shadow.as_ref().is_some_and(|s| {
+                    let (start, slen) = s.span();
+                    arguments
+                        .checked_add(len.max(1))
+                        .is_some_and(|end| arguments >= start && end <= start + slen)
+                });
+            if !hit {
+                let Some(found) = crate::shadow::find_any(arguments, len) else {
+                    crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::UnmappedArgs, || {
+                        crate::pipeline::diag_key(self.pipeline as This)
+                    });
+                    why("arguments outside title buffers");
+                    return false;
+                };
+                self.indirect_args_epoch = buf_epoch;
+                self.indirect_args_shadow = Some(found);
+            }
+            self.indirect_args_shadow.as_ref().unwrap()
+        } else if fast
             && self.indirect_args_epoch == buf_epoch
             && let Some(cached) = self.indirect_args_shadow.as_ref().filter(|s| {
                 let (start, slen) = s.span();
@@ -4765,7 +4901,7 @@ impl State {
                     .is_some_and(|end| arguments >= start && end <= start + slen)
             })
         {
-            cached.clone()
+            owned_args.insert(cached.clone())
         } else {
             let Some(found) = crate::shadow::find_any(arguments, len) else {
                 crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::UnmappedArgs, || {
@@ -4778,7 +4914,7 @@ impl State {
                 self.indirect_args_epoch = buf_epoch;
                 self.indirect_args_shadow = Some(found.clone());
             }
-            found
+            owned_args.insert(found)
         };
         let counter = match count {
             Some(at) => {
@@ -4837,107 +4973,136 @@ impl State {
             self.window = None;
         }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch_at = if batches() > 0 && max == 1 && count.is_none() {
+            let refresh_t = prof_on.then(std::time::Instant::now);
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            if let Some(t) = refresh_t {
+                INDIRECT_PROF[5].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            let batch_t = prof_on.then(std::time::Instant::now);
+            let at = Self::batched_at(
+                &mut self.batch,
+                &mut self.host_pipeline,
+                &mut self.host_roots,
+                list,
+                args,
+                arguments,
+                kind,
+            );
+            if let Some(t) = batch_t {
+                INDIRECT_PROF[6].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            at
         } else {
             None
         };
-        if batch.is_some() {
+        let (bounded, at) = if prebind_fast && let Some(at) = batch_at {
             self.window = None;
-        }
-        // A window of records clamped in one pass (`windows`): for single
-        // records without a count buffer, drawn by shaders that store to no
-        // buffer. Anything else ends the window: it uses the scratch buffer
-        // or may write the arguments.
-        const WINDOW_USE: usize = usize::MAX - 0x77;
-        let offset = args.offset(arguments);
-        let windowed = !ordered
-            && windows()
-            && kind != DISPATCH
-            && max == 1
-            && count.is_none()
-            && !p.stages.iter().any(|stage| stage.translated().stores);
-        // Another host list (a new one after a cut, or this one after its
-        // reset) has another scratch buffer, or this one's with old bytes.
-        if !windowed || list.first_use(WINDOW_USE) {
-            self.window = None;
-        }
-        let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;
-        let hit = self
-            .window
-            .as_ref()
-            .filter(|w| same(w) && offset >= w.base)
-            .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
-            .map(|w| (w.scratch.clone(), offset - w.base));
-        let prof_on = crate::host::submit_profile_on();
-        let (bounded, at) = match batch.or(hit) {
-            Some(hit) => {
-                if prof_on {
-                    INDIRECT_PROF[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                hit
+            if prof_on {
+                INDIRECT_PROF[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            None => {
-                // A record a short step after the last window's last one
-                // (the same step as that window's, if it had one): the
-                // title walks the buffer, so the ones that step apart
-                // after it are clamped with it.
-                let (step, records) = match &self.window {
-                    Some(w) if windowed && same(w) => {
-                        let last = w.base + u64::from(w.records - 1) * u64::from(w.step);
-                        let step = offset.saturating_sub(last);
-                        let walks = step >= u64::from(stride)
-                            && step <= 256
-                            && step % 4 == 0
-                            && (w.records == 1 || step == u64::from(w.step));
-                        if walks {
-                            let fit = (args.left(arguments) / step).min(WINDOW_MOST) as u32;
-                            (step as u32, (if w.records == 1 { 16 } else { w.records * 2 }).min(fit).max(1))
-                        } else {
-                            (stride, max)
-                        }
+            (BoundedArg::Batch, at)
+        } else {
+            let batch = batch_at.map(|at| (self.batch.as_ref().unwrap().scratch.clone(), at));
+            if batch.is_some() {
+                self.window = None;
+            }
+            // A window of records clamped in one pass (`windows`): for single
+            // records without a count buffer, drawn by shaders that store to no
+            // buffer. Anything else ends the window: it uses the scratch buffer
+            // or may write the arguments.
+            const WINDOW_USE: usize = usize::MAX - 0x77;
+            let offset = args.offset(arguments);
+            let windowed = !ordered
+                && windows()
+                && kind != DISPATCH
+                && max == 1
+                && count.is_none()
+                && !p.stages.iter().any(|stage| stage.translated().stores);
+            // Another host list (a new one after a cut, or this one after its
+            // reset) has another scratch buffer, or this one's with old bytes.
+            if !windowed || list.first_use(WINDOW_USE) {
+                self.window = None;
+            }
+            let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;
+            let hit = self
+                .window
+                .as_ref()
+                .filter(|w| same(w) && offset >= w.base)
+                .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
+                .map(|w| (w.scratch.clone(), offset - w.base));
+            match batch.or(hit) {
+                Some((res, at)) => {
+                    if prof_on {
+                        INDIRECT_PROF[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    _ => (stride, max),
-                };
-                args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
-                if let Some((s, at)) = &counter {
-                    s.refresh(list, *at, 4);
+                    (BoundedArg::Owned(res), at)
                 }
-                // Bounded first: the clamp binds a compute pipeline of its
-                // own and copies clamped active records into a scratch
-                // buffer at offset 0.
-                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
-                // More than the record asked for: a window clamped ahead,
-                // whose unfilled slots must not spend the list's budget.
-                let bounded = if windowed && records > 1 {
-                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
-                } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
-                };
-                let Some(bounded) = bounded else {
-                    self.window = None;
-                    crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::NotBounded, || {
-                        crate::pipeline::diag_key(self.pipeline as This)
+                None => {
+                    // A record a short step after the last window's last one
+                    // (the same step as that window's, if it had one): the
+                    // title walks the buffer, so the ones that step apart
+                    // after it are clamped with it.
+                    let (step, records) = match &self.window {
+                        Some(w) if windowed && same(w) => {
+                            let last = w.base + u64::from(w.records - 1) * u64::from(w.step);
+                            let step = offset.saturating_sub(last);
+                            let walks = step >= u64::from(stride)
+                                && step <= 256
+                                && step % 4 == 0
+                                && (w.records == 1 || step == u64::from(w.step));
+                            if walks {
+                                let fit = (args.left(arguments) / step).min(WINDOW_MOST) as u32;
+                                (step as u32, (if w.records == 1 { 16 } else { w.records * 2 }).min(fit).max(1))
+                            } else {
+                                (stride, max)
+                            }
+                        }
+                        _ => (stride, max),
+                    };
+                    let refresh_t = prof_on.then(std::time::Instant::now);
+                    args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
+                    if let Some((s, at)) = &counter {
+                        s.refresh(list, *at, 4);
+                    }
+                    if let Some(t) = refresh_t {
+                        INDIRECT_PROF[5].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    // Bounded first: the clamp binds a compute pipeline of its
+                    // own and copies clamped active records into a scratch
+                    // buffer at offset 0.
+                    let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                    // More than the record asked for: a window clamped ahead,
+                    // whose unfilled slots must not spend the list's budget.
+                    let bounded = if windowed && records > 1 {
+                        crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                    } else {
+                        crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    };
+                    let Some(bounded) = bounded else {
+                        self.window = None;
+                        crate::diag_22_7::note_indirect_drop(crate::diag_22_7::IndirectDrop::NotBounded, || {
+                            crate::pipeline::diag_key(self.pipeline as This)
+                        });
+                        why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                        return false;
+                    };
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                    if prof_on {
+                        INDIRECT_PROF[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.window = windowed.then(|| Window {
+                        copy: args.id(),
+                        kind,
+                        stride,
+                        step,
+                        base: offset,
+                        records,
+                        scratch: bounded.clone(),
                     });
-                    why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                    return false;
-                };
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
-                if prof_on {
-                    INDIRECT_PROF[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (BoundedArg::Owned(bounded), 0)
                 }
-                self.window = windowed.then(|| Window {
-                    copy: args.id(),
-                    kind,
-                    stride,
-                    step,
-                    base: offset,
-                    records,
-                    scratch: bounded.clone(),
-                });
-                (bounded, 0)
             }
         };
         let bind_t = prof_on.then(std::time::Instant::now);
@@ -4971,6 +5136,10 @@ impl State {
         } else {
             None
         };
+        let bounded_ref: &ID3D12Resource = match &bounded {
+            BoundedArg::Batch => &self.batch.as_ref().expect("batch kept across bind").scratch,
+            BoundedArg::Owned(res) => res,
+        };
         let d3d_t = prof_on.then(std::time::Instant::now);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
@@ -4978,7 +5147,7 @@ impl State {
             list.list.ExecuteIndirect(
                 &signature,
                 max,
-                &bounded,
+                bounded_ref,
                 at,
                 counter.as_ref().map(|(s, _)| &s.buffer),
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
@@ -5078,6 +5247,14 @@ mod thread_tests {
 fn indirect_fast() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_FAST").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_INDIRECT_PREBIND_FAST=0`: disable the pre-bind fast paths in
+/// `State::execute_indirect` (pipeline cache, skipping windowed checks on
+/// batch hit, and avoiding extra `Arc`/`ID3D12Resource` clones).
+fn indirect_prebind_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_PREBIND_FAST").is_none_or(|v| v != "0"))
 }
 
 /// The host command signature for one argument of `kind` with records

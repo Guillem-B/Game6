@@ -663,6 +663,7 @@ impl Work for Job {
                 }
             }
             Job::Present(texture, overlay, shown) => {
+                let present_t = crate::host::submit_profile_on().then(Instant::now);
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
@@ -672,6 +673,9 @@ impl Work for Job {
                         (&ov.texture, st)
                     });
                     super::show_planes(&texture.texture, state, over, shown);
+                }
+                if let Some(t) = present_t {
+                    crate::host::note_behind_present_ns(t.elapsed().as_nanos() as u64);
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
